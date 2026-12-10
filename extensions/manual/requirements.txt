@@ -1,0 +1,4 @@
+# 装在电脑上。树莓派不要用这份清单，请按 extensions/README.md 使用 apt。
+opencv-python
+numpy
+pygame

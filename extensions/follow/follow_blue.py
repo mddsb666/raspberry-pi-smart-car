@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""识别纯蓝卡纸并跟随。丢失、太小或太近时停车。"""
+
+import argparse
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+try:
+    import cv2
+    import numpy as np
+except ImportError as error:
+    raise SystemExit(
+        "跟随程序需要在树莓派上安装 python3-opencv 和 python3-numpy。\n"
+        f"导入失败：{error}"
+    ) from error
+
+from common.camera import Camera, add_camera_args
+from common.http_stream import ReuseServer, encode_jpeg, local_ip, respond_stream
+from common.motors import Motors
+from guide import decide, load_config, save_hsv
+
+CONFIG_PATH = Path(__file__).with_name("blue_card.json")
+PORT = 8090
+LOOP_SECONDS = 0.1
+ARM_SECONDS = 1.0
+CONFIRM_FRAMES = 3
+
+
+class App:
+    jpeg = None
+    stop_event = threading.Event()
+    frame_lock = threading.Lock()
+
+
+def find_blue(frame, lower, upper):
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, np.array(lower, np.uint8), np.array(upper, np.uint8))
+    kernel = np.ones((5, 5), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    found = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours = found[-2]
+    if not contours:
+        return None, None, 0, mask, None
+    contour = max(contours, key=cv2.contourArea)
+    area = float(cv2.contourArea(contour))
+    moments = cv2.moments(contour)
+    if moments["m00"] == 0:
+        return None, None, 0, mask, None
+    cx = int(moments["m10"] / moments["m00"])
+    cy = int(moments["m01"] / moments["m00"])
+    return cx, cy, area, mask, contour
+
+
+def annotate(frame, mask, contour, cx, cy, moving, config):
+    height, width = frame.shape[:2]
+    half = width / 2
+    margin = int(config["deadzone"] * half)
+    for column in (int(half - margin), int(half), int(half + margin)):
+        color = (255, 255, 255) if column == int(half) else (160, 160, 160)
+        cv2.line(frame, (column, 0), (column, height), color, 1)
+    if contour is not None and cx is not None:
+        color = (0, 255, 0) if moving else (0, 0, 255)
+        x, y, box_width, box_height = cv2.boundingRect(contour)
+        cv2.rectangle(frame, (x, y), (x + box_width, y + box_height), color, 2)
+        cv2.circle(frame, (cx, cy), 5, color, -1)
+    if width >= 160 and height >= 120:
+        small = cv2.cvtColor(cv2.resize(mask, (160, 120)), cv2.COLOR_GRAY2BGR)
+        frame[0:120, 0:160] = small
+    return frame
+
+
+def sample_card(camera, config_path):
+    frame = None
+    for _ in range(10):
+        frame = camera.read()
+        if frame is not None:
+            break
+        time.sleep(0.1)
+    if frame is None:
+        raise SystemExit("没有读到画面，无法采样。")
+    height, width = frame.shape[:2]
+    roi = frame[int(height * 0.4):int(height * 0.6), int(width * 0.4):int(width * 0.6)]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    hue, saturation, value = (float(item) for item in np.median(hsv.reshape(-1, 3), axis=0))
+    print(f"中央区域 HSV 中位数：H={hue:.0f} S={saturation:.0f} V={value:.0f}")
+    if not 80 <= hue <= 145 or saturation < 50:
+        raise SystemExit("中央区域不像蓝色卡纸。请把蓝卡充满画面中央，并避开蓝衣服和蓝色背景后重试。")
+    lower = [
+        max(80, int(round(hue)) - 12),
+        max(40, int(round(saturation)) - 50),
+        max(30, int(round(value)) - 70),
+    ]
+    upper = [min(145, int(round(hue)) + 12), 255, 255]
+    save_hsv(config_path, lower, upper)
+    print(f"已写入 {config_path}")
+    print(f"HSV 下限 {lower}，上限 {upper}")
+    print("下一步先运行：python3 extensions/follow/follow_blue.py --look")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.request.settimeout(3.0)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/stream":
+            def latest():
+                with App.frame_lock:
+                    return App.jpeg
+
+            respond_stream(self, latest, App.stop_event.is_set)
+            return
+        if path == "/":
+            body = "蓝卡跟随预览。\n画面：/stream\n这个服务不接受行驶指令。\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_error(404)
+
+    def log_message(self, fmt, *args):
+        if self.path.startswith("/stream"):
+            return
+        super().log_message(fmt, *args)
+
+
+def publish(frame):
+    jpeg = encode_jpeg(frame)
+    if jpeg is None:
+        return
+    with App.frame_lock:
+        App.jpeg = jpeg
+
+
+def follow(camera, motors, config, preview, ultrasonic):
+    server = None
+    if preview:
+        try:
+            server = ReuseServer(("0.0.0.0", PORT), Handler)
+        except OSError as error:
+            raise SystemExit(f"端口 {PORT} 无法监听：{error}。请先停下手动控制或其他推流程序。") from error
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        address = local_ip() or "小车IP"
+        print(f"预览画面：python3 extensions/manual/desktop.py {address} --view", flush=True)
+
+    seen = 0
+    misses = 0
+    last_status = ""
+    last_print = 0.0
+    cached_distance = None
+    last_range = 0.0
+    started = time.monotonic()
+    try:
+        while not App.stop_event.is_set():
+            began = time.monotonic()
+            try:
+                frame = camera.read()
+            except Exception as error:
+                print(f"读取摄像头失败：{error}", file=sys.stderr)
+                if motors is not None:
+                    motors.stop()
+                break
+            if frame is None:
+                misses += 1
+                if misses >= 5 and motors is not None:
+                    motors.stop()
+                    seen = 0
+                App.stop_event.wait(0.05)
+                continue
+            misses = 0
+            height, width = frame.shape[:2]
+            cx, cy, area, mask, contour = find_blue(frame, config["hsv_lower"], config["hsv_upper"])
+            distance = None
+            now = time.monotonic()
+            if ultrasonic and now - last_range >= 0.3:
+                cached_distance = motors.read_distance_cm()
+                last_range = now
+            if ultrasonic:
+                distance = cached_distance
+            left, right, status = decide(cx, area, width, height, distance, config)
+            moving = left != 0 or right != 0
+            if motors is not None and now - started < ARM_SECONDS:
+                motors.stop()
+                seen = 0
+                moving = False
+                status = "准备中，尚未驱动"
+            elif motors is None:
+                seen = CONFIRM_FRAMES if moving else 0
+            elif not moving:
+                seen = 0
+                motors.stop()
+            else:
+                seen += 1
+                if seen >= CONFIRM_FRAMES:
+                    motors.set_signed(left, right)
+                else:
+                    motors.stop()
+                    status = status + "（确认中）"
+                    moving = False
+            if preview:
+                publish(annotate(frame, mask, contour, cx, cy, moving, config))
+            if status != last_status or now - last_print >= 1:
+                print(status, flush=True)
+                last_status = status
+                last_print = now
+            remain = LOOP_SECONDS - (time.monotonic() - began)
+            if remain > 0:
+                App.stop_event.wait(remain)
+    finally:
+        App.stop_event.set()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+
+
+def request_stop(_signum, _frame):
+    App.stop_event.set()
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description="纯蓝卡纸跟随")
+    parser.add_argument("--sample", action="store_true", help="把画面中央的蓝卡写入 HSV 配置后退出")
+    parser.add_argument("--look", action="store_true", help="只识别并推出预览，不驱动电机")
+    parser.add_argument("--preview", action="store_true", help="跟随的同时推出带标记的画面")
+    parser.add_argument("--ultrasonic", action="store_true", help="启用尚未校准的超声波，小于配置距离时停车")
+    parser.add_argument("--config", default=str(CONFIG_PATH))
+    add_camera_args(parser)
+    args = parser.parse_args(argv)
+    if args.sample and (args.look or args.preview or args.ultrasonic):
+        raise SystemExit("--sample 只采样，不能同时跟随或预览。")
+    if args.look and args.preview:
+        raise SystemExit("请只选一个：--look 只看不走，--preview 边走边看。")
+
+    import signal
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+
+    width = args.width or 320
+    height = args.height or 240
+    config = load_config(args.config)
+    camera = Camera(width, height, rotate=args.rotate, mirror=args.mirror)
+    motors = None
+    sampled = False
+    try:
+        if args.sample:
+            sample_card(camera, args.config)
+            sampled = True
+            return 0
+        if not args.look:
+            motors = Motors()
+            if args.ultrasonic:
+                motors.enable_range()
+            print("1 秒后开始跟随。蓝卡放在车前约 40～80 厘米，周围留出空地。Ctrl+C 停车。", flush=True)
+        else:
+            print("只观察蓝卡，电机不会转动。Ctrl+C 退出。", flush=True)
+        follow(camera, motors, config, preview=args.look or args.preview, ultrasonic=args.ultrasonic and motors is not None)
+    finally:
+        App.stop_event.set()
+        if motors is not None:
+            motors.close()
+        camera.close()
+        if sampled:
+            print("采样结束。", flush=True)
+        elif motors is not None:
+            print("蓝卡跟随已退出，电机已停止。", flush=True)
+        else:
+            print("蓝卡观察已退出。", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        raise SystemExit(130)
