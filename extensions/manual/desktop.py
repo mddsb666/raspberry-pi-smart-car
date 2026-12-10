@@ -46,6 +46,7 @@ class Session:
     def __init__(self):
         self.lock = threading.Lock()
         self.frame = None
+        self.frame_at = None
         self.action = "stop"
         self.status = "正在连接小车摄像头…"
         self.link = ""
@@ -54,11 +55,19 @@ class Session:
     def set_frame(self, frame):
         with self.lock:
             self.frame = frame
+            self.frame_at = time.monotonic()
             self.status = "画面已连接"
 
     def set_status(self, status):
         with self.lock:
             self.status = status
+
+    def lose_frame(self):
+        with self.lock:
+            self.frame = None
+            self.frame_at = None
+            self.action = "stop"
+            self.status = "画面已断开，正在重新连接…"
 
     def set_link(self, link):
         with self.lock:
@@ -70,7 +79,20 @@ class Session:
 
     def snapshot(self):
         with self.lock:
+            self._expire_frame_locked()
             return self.frame, self.action, self.status, self.link
+
+    def drive_action(self):
+        with self.lock:
+            self._expire_frame_locked()
+            return self.action if self.frame is not None else "stop"
+
+    def _expire_frame_locked(self):
+        if self.frame_at is not None and time.monotonic() - self.frame_at >= 0.8:
+            self.frame = None
+            self.frame_at = None
+            self.action = "stop"
+            self.status = "没有新画面，已暂停行驶"
 
 
 def post_action(url, action):
@@ -97,8 +119,7 @@ class Sender:
             return
         last_time = 0.0
         while not self.stop_event.is_set():
-            with self.session.lock:
-                action = self.session.action
+            action = self.session.drive_action()
             now = time.monotonic()
             due = action != self.last_sent or (action != "stop" and now - last_time >= 0.2)
             if due:
@@ -106,17 +127,18 @@ class Sender:
                     self.send(action)
                     last_time = time.monotonic()
                 except (urllib.error.URLError, TimeoutError, OSError):
+                    self.session.set_action("stop")
                     self.session.set_link("指令发送失败，小车会在失联后停车")
             self.stop_event.wait(0.05)
 
 
-def read_frames(stream_url, session, stop_event, view_only):
+def read_frames(stream_url, session, stop_event):
     buffer = b""
     while not stop_event.is_set():
         try:
             request = urllib.request.Request(stream_url, headers={"User-Agent": "car-desktop"})
             with urllib.request.urlopen(request, timeout=8) as response:
-                session.set_status("画面已连接")
+                session.set_status("已连接，等待新画面…")
                 while not stop_event.is_set():
                     chunk = response.read(4096)
                     if not chunk:
@@ -127,12 +149,11 @@ def read_frames(stream_url, session, stop_event, view_only):
                         if frame is not None:
                             session.set_frame(frame)
         except (urllib.error.URLError, TimeoutError, OSError):
-            session.set_status("正在连接小车摄像头…")
-            if not view_only:
-                session.set_action("stop")
-            buffer = b""
-            if stop_event.wait(1):
-                break
+            pass
+        session.lose_frame()
+        buffer = b""
+        if stop_event.wait(1):
+            break
 
 
 def load_font(size):
@@ -265,7 +286,7 @@ def main(argv):
     stop_event = threading.Event()
     install_signal(stop_event, session)
     threading.Thread(
-        target=read_frames, args=(stream, session, stop_event, view_only), daemon=True
+        target=read_frames, args=(stream, session, stop_event), daemon=True
     ).start()
     sender = Sender(drive, session, stop_event, view_only)
     if not view_only:

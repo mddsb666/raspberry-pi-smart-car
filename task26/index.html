@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>智能小车遥控</title>
+    <style>
+        :root { color-scheme: light; background: #edf3f5; color: #172d39; font-family: system-ui, sans-serif; }
+        * { box-sizing: border-box; }
+        body { margin: 0; padding: 20px; }
+        main { max-width: 800px; margin: 0 auto; }
+        h1 { margin: 0 0 4px; font-size: clamp(26px, 6vw, 36px); letter-spacing: -.03em; }
+        h2 { margin: 0 0 14px; font-size: 21px; }
+        p { margin: 0; line-height: 1.55; }
+        #mode { margin-bottom: 18px; color: #4b626e; }
+        .cards { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        section { background: #fff; padding: clamp(14px, 4vw, 22px); border: 1px solid #d1dee4; border-radius: 16px; }
+        fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+        .drive { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; grid-template-areas: ". forward ." "left stop right" ". backward ."; }
+        button { border: 1px solid #bed3dd; border-radius: 10px; min-height: 50px; padding: 6px;
+                 background: #e9f3f6; color: #173746; font: inherit; font-weight: 650; cursor: pointer; }
+        button:active { background: #cde4ec; }
+        button:disabled { opacity: .65; cursor: wait; }
+        button[data-drive="stop"] { background: #aa242d; color: #fff; border-color: #aa242d; }
+        button[data-drive="stop"]:active { background: #7c2028; }
+        button[data-pose="center"] { width: 100%; color: #fff; background: #195773; border-color: #195773; }
+        .axis { margin-bottom: 12px; }
+        .axis label { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; }
+        input[type="range"] { display: block; width: 100%; height: 34px; margin: 0; accent-color: #195773; }
+        .bounds { display: flex; justify-content: space-between; color: #4b626e; font-size: 13px; }
+        .status { display: block; margin-top: 12px; min-height: 24px; color: #405966; }
+        @media (max-width: 620px) {
+            body { padding: 12px; }
+            .cards { grid-template-columns: 1fr; }
+        }
+    </style>
+</head>
+<body>
+    <main>
+        <h1>智能小车遥控</h1>
+        <p id="mode" role="status">正在连接树莓派</p>
+        <div class="cards">
+            <section aria-label="行驶控制">
+                <h2>行驶</h2>
+                <fieldset id="drive" class="drive" disabled>
+                    <button type="button" data-drive="forward" style="grid-area: forward">前进</button>
+                    <button type="button" data-drive="left" style="grid-area: left">左转</button>
+                    <button type="button" data-drive="stop" style="grid-area: stop">停车</button>
+                    <button type="button" data-drive="right" style="grid-area: right">右转</button>
+                    <button type="button" data-drive="backward" style="grid-area: backward">后退</button>
+                </fieldset>
+                <output class="status" id="drive-status" aria-live="polite">短按一次，最多行驶 0.5 秒。</output>
+            </section>
+            <section aria-label="云台控制">
+                <h2>摄像头云台</h2>
+                <fieldset id="gimbal" disabled>
+                    <div class="axis">
+                        <label for="pan">左右目标角度 <span id="pan-value"></span></label>
+                        <input type="range" id="pan">
+                        <div class="bounds" id="pan-bounds"></div>
+                    </div>
+                    <div class="axis">
+                        <label for="tilt">上下目标角度 <span id="tilt-value"></span></label>
+                        <input type="range" id="tilt">
+                        <div class="bounds" id="tilt-bounds"></div>
+                    </div>
+                    <button type="button" data-pose="center">回中</button>
+                </fieldset>
+                <output class="status" id="gimbal-status" aria-live="polite">松手后缓慢转到目标。</output>
+            </section>
+        </div>
+    </main>
+    <script>
+        const mode = document.getElementById('mode');
+        const drive = document.getElementById('drive');
+        const gimbal = document.getElementById('gimbal');
+        const driveStatus = document.getElementById('drive-status');
+        const gimbalStatus = document.getElementById('gimbal-status');
+        let driveSequence = 0;
+
+        async function send(path, action, timeout) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeout);
+            try {
+                const reply = await fetch(path, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({action}),
+                    signal: controller.signal
+                });
+                const result = await reply.json();
+                if (!reply.ok) throw new Error(result.error || '指令执行失败。');
+                return result;
+            } catch (error) {
+                if (error.name === 'AbortError') throw new Error('等待回执超时。');
+                if (error instanceof TypeError) throw new Error('连接中断，请检查热点。');
+                if (error instanceof SyntaxError) throw new Error('无法读取树莓派回执。');
+                throw error;
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        async function driveTo(button) {
+            const sequence = ++driveSequence;
+            const action = button.dataset.drive;
+            driveStatus.textContent = '正在发送 ' + button.textContent;
+            try {
+                const result = await send('/api/action', action, 4000);
+                if (sequence === driveSequence) driveStatus.textContent = '已接收 ' + result.label;
+            } catch (error) {
+                if (sequence === driveSequence) driveStatus.textContent = error.message || '未收到行驶回执。';
+            }
+        }
+
+        function showAngle(slider) {
+            document.getElementById(slider.id + '-value').textContent = slider.value + '°';
+        }
+
+        async function moveGimbal(action) {
+            gimbal.disabled = true;
+            gimbalStatus.textContent = '正在调整云台。';
+            try {
+                const result = await send('/api/pose', action, action === 'center' ? 30000 : 16000);
+                for (const target of result.targets) {
+                    const slider = gimbal.querySelector('[data-channel="' + target.channel + '"]');
+                    if (slider) {
+                        slider.value = target.angle;
+                        showAngle(slider);
+                    }
+                }
+                gimbalStatus.textContent = '目标 ' + result.targets.map(item => item.axis + ' ' + item.angle + '°').join('、');
+            } catch (error) {
+                gimbalStatus.textContent = error.message || '未收到云台回执。';
+            } finally {
+                gimbal.disabled = false;
+            }
+        }
+
+        async function connect() {
+            if (location.protocol === 'file:') {
+                mode.textContent = '请用浏览器打开树莓派上的遥控网页。';
+                return;
+            }
+            const reply = await fetch('/api/status', {cache: 'no-store'});
+            if (!reply.ok) throw new Error();
+            const config = await reply.json();
+            mode.textContent = config.live ? '实车模式' : '观察模式 · 仅显示指令回执';
+            for (const [axis, settings] of Object.entries(config.axes)) {
+                const slider = document.getElementById(axis);
+                slider.min = settings.min;
+                slider.max = settings.max;
+                slider.step = settings.step;
+                slider.value = settings.center;
+                slider.dataset.channel = settings.channel;
+                showAngle(slider);
+                const bounds = document.getElementById(axis + '-bounds');
+                for (const value of [settings.min, settings.max]) {
+                    const label = document.createElement('span');
+                    label.textContent = value + '°';
+                    bounds.append(label);
+                }
+                slider.addEventListener('input', () => showAngle(slider));
+                slider.addEventListener('change', () => moveGimbal(axis + '-' + slider.value));
+            }
+            drive.disabled = false;
+            gimbal.disabled = false;
+        }
+
+        for (const button of drive.querySelectorAll('[data-drive]')) {
+            button.addEventListener('click', () => driveTo(button));
+        }
+        gimbal.querySelector('[data-pose="center"]').addEventListener('click', () => moveGimbal('center'));
+        connect().catch(() => { mode.textContent = '未连到树莓派，请确认手机和小车使用同一个热点。'; });
+    </script>
+</body>
+</html>

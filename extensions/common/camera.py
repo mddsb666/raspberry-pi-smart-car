@@ -49,6 +49,9 @@ class Camera:
                 buffer_count=2,
             )
             camera.configure(config)
+            pixel_format = camera.camera_configuration()["main"]["format"]
+            if pixel_format != "RGB888":
+                raise RuntimeError(f"请求 RGB888 后摄像头实际输出 {pixel_format}")
             camera.start()
         except Exception as error:
             if camera is not None:
@@ -63,11 +66,14 @@ class Camera:
         return True
 
     def _try_opencv(self):
-        capture = cv2.VideoCapture(0)
+        backend = cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY
+        capture = cv2.VideoCapture(0, backend)
+        capture.set(cv2.CAP_PROP_CONVERT_RGB, 1)
         capture.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not capture.isOpened():
+            capture.release()
             raise SystemExit(
                 "打不开摄像头。官方 CSI 摄像头需要 python3-picamera2；"
                 "USB 摄像头应出现在 /dev/video0。请先停下其他占用摄像头的程序。"
@@ -78,13 +84,15 @@ class Camera:
     def read(self):
         if self._picam is not None:
             frame = self._picam.capture_array()
-            if frame.ndim == 3 and frame.shape[2] == 4:
-                frame = frame[:, :, :3]
             # picamera2 的 RGB888 在内存里按 BGR 排列，OpenCV 可以直接使用。
         else:
             ok, frame = self._cap.read()
             if not ok:
                 return None
+        if frame is None or frame.ndim != 3 or frame.shape[2] not in (3, 4):
+            return None
+        if frame.shape[2] == 4:
+            frame = frame[:, :, :3]
         frame = rotate_frame(frame, self.rotate)
         if self.mirror:
             frame = cv2.flip(frame, 1)

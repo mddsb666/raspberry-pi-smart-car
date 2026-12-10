@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>树莓派小车遥控</title>
+    <style>
+        :root { color-scheme: light; font-family: system-ui, sans-serif; color: #172735; background: #edf2f5; }
+        * { box-sizing: border-box; }
+        body { margin: 0; padding: 20px; min-height: 100vh; display: grid; place-items: center; }
+        main { width: min(100%, 420px); background: #fff; border: 1px solid #d4dee5; border-radius: 20px; padding: clamp(18px, 5vw, 32px); }
+        h1 { margin: 0 0 10px; font-size: clamp(23px, 6vw, 32px); }
+        p { margin: 0 0 20px; color: #425565; line-height: 1.5; }
+        .controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; grid-template-areas: ". forward ." "left stop right" ". backward ."; }
+        button { min-height: 65px; padding: 8px 3px; border: 1px solid #c0d2df; border-radius: 12px; background: #e8f1f7; color: #153247; font: inherit; font-weight: 650; cursor: pointer; touch-action: manipulation; }
+        button:active { background: #c4e3f1; }
+        button[data-action="stop"] { background: #a5242b; color: #fff; border-color: #a5242b; }
+        output { display: block; min-height: 24px; margin-top: 20px; color: #29465b; }
+    </style>
+</head>
+<body>
+    <main>
+        <h1>树莓派小车遥控</h1>
+        <p>{% if driving %}实车模式 · 每次短按最多行驶 0.5 秒{% else %}观察模式 · 仅显示指令{% endif %}</p>
+        <div class="controls">
+            {% for action, label in actions.items() %}
+            <button type="button" data-action="{{ action }}" style="grid-area: {{ action }}">{{ label }}</button>
+            {% endfor %}
+        </div>
+        <output id="status" aria-live="polite">等待指令</output>
+    </main>
+    <script>
+        const status = document.getElementById('status');
+        let latest = 0;
+
+        for (const button of document.querySelectorAll('[data-action]')) {
+            button.addEventListener('click', async () => {
+                const sequence = ++latest;
+                status.textContent = '正在发送' + button.textContent;
+                try {
+                    const response = await fetch('/api/action', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({action: button.dataset.action}),
+                        signal: AbortSignal.timeout(4000)
+                    });
+                    const result = await response.json();
+                    if (sequence === latest) {
+                        status.textContent = response.ok ? '已接收' + result.label : result.error;
+                    }
+                } catch (_) {
+                    if (sequence === latest) status.textContent = '连接中断，请检查热点。';
+                }
+            });
+        }
+    </script>
+</body>
+</html>

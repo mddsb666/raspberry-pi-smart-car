@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>树莓派摄像头云台</title>
+    <style>
+        :root { color-scheme: light; font-family: system-ui, sans-serif; color: #172735; background: #edf2f5; }
+        * { box-sizing: border-box; }
+        body { margin: 0; min-height: 100vh; padding: 20px; display: grid; place-items: center; }
+        main { width: min(100%, 420px); padding: clamp(18px, 5vw, 32px); background: white; border: 1px solid #d4dee5; border-radius: 20px; }
+        h1 { margin: 0 0 10px; font-size: clamp(22px, 6vw, 30px); }
+        p { margin: 0 0 18px; color: #425565; line-height: 1.55; }
+        .controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; grid-template-areas: ". up ." "left center right" ". down ."; }
+        .adjustment { margin: 0 0 18px; }
+        .slider-label { display: flex; justify-content: space-between; align-items: center; font-weight: 650; }
+        input[type="range"] { display: block; width: 100%; min-height: 40px; margin: 4px 0 0; accent-color: #1c5977; }
+        .bounds { display: flex; justify-content: space-between; font-size: 14px; color: #425565; }
+        button { min-height: 60px; padding: 8px 4px; border: 1px solid #c0d2df; border-radius: 12px; background: #e8f1f7; color: #153247; font: inherit; font-weight: 650; cursor: pointer; touch-action: manipulation; }
+        button:active { background: #c4e3f1; }
+        button[data-action="center"] { background: #1c5977; color: white; border-color: #1c5977; }
+        .full-width { width: 100%; }
+        button:disabled { cursor: wait; opacity: .65; }
+        output { display: block; min-height: 48px; margin-top: 18px; line-height: 1.5; color: #29465b; }
+    </style>
+</head>
+<body>
+    <main>
+        <h1>{{ '摄像头云台手动调角' if calibrating else '树莓派摄像头云台' }}</h1>
+        <p>{{ '实物模式' if moving else '观察模式' }} · 左右 PW{{ pan }} · 上下 PW{{ tilt }}</p>
+        {% if calibrating %}
+        <p>左右轴每格 1°，上下轴每格 10°。松手后缓慢转到目标。</p>
+        {% for axis, title in axes.items() %}
+        {% set angle_min = angle_ranges[axis].start %}
+        {% set angle_max = angle_ranges[axis].stop - 1 %}
+        {% set selected = slider_centers[axis] %}
+        <div class="adjustment">
+            <label class="slider-label" for="{{ axis }}-angle">
+                {{ title }}目标角度 <span id="{{ axis }}-value">{{ selected }}°</span>
+            </label>
+            <input type="range" id="{{ axis }}-angle" data-axis="{{ axis }}" data-title="{{ title }}"
+                   data-channel="{{ pan if axis == 'pan' else tilt }}"
+                   min="{{ angle_min }}" max="{{ angle_max }}" step="{{ angle_ranges[axis].step }}" value="{{ selected }}">
+            <div class="bounds"><span>{{ angle_min }}°</span><span>{{ angle_max }}°</span></div>
+        </div>
+        {% endfor %}
+        <button type="button" class="full-width" data-action="center">回中</button>
+        {% else %}
+        <div class="controls">
+            {% for action, (label, _) in actions.items() %}
+            <button type="button" data-action="{{ action }}" style="grid-area: {{ action }}">{{ label }}</button>
+            {% endfor %}
+        </div>
+        {% endif %}
+        <output id="status" aria-live="polite">等待指令</output>
+    </main>
+    <script>
+        const status = document.getElementById('status');
+        const controls = document.querySelectorAll('[data-action], [data-axis]');
+        const sliders = document.querySelectorAll('[data-axis]');
+
+        async function send(action, label) {
+            controls.forEach(control => { control.disabled = true; });
+            status.textContent = '正在发送 ' + label;
+            try {
+                const response = await fetch('/api/pose', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({action}),
+                    signal: AbortSignal.timeout(action === 'center' ? 30000 : 16000)
+                });
+                const result = await response.json();
+                if (response.ok) {
+                    if (action === 'center') {
+                        for (const slider of sliders) {
+                            const target = result.targets.find(item => item.channel === Number(slider.dataset.channel));
+                            if (target) {
+                                slider.value = target.angle;
+                                document.getElementById(slider.dataset.axis + '-value').textContent = slider.value + '°';
+                            }
+                        }
+                    }
+                    const angles = result.targets.map(item => item.axis + ' ' + item.angle + '°');
+                    status.textContent = '已接收 · 目标 ' + angles.join('、');
+                } else {
+                    status.textContent = result.error;
+                }
+            } catch (_) {
+                status.textContent = '未收到确认，请检查连接。';
+            } finally {
+                controls.forEach(control => { control.disabled = false; });
+            }
+        }
+
+        for (const button of document.querySelectorAll('[data-action]')) {
+            button.addEventListener('click', () => send(button.dataset.action, button.textContent));
+        }
+
+        for (const slider of sliders) {
+            const axis = slider.dataset.axis;
+            const value = document.getElementById(axis + '-value');
+            slider.addEventListener('input', () => { value.textContent = slider.value + '°'; });
+            slider.addEventListener('change', () => {
+                send(axis + '-' + slider.value, slider.dataset.title + ' ' + slider.value + '°');
+            });
+        }
+    </script>
+</body>
+</html>

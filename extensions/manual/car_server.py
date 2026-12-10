@@ -2,6 +2,8 @@
 """树莓派端：推出摄像头画面，并接受电脑发来的 WASD 行驶指令。"""
 
 import argparse
+import math
+import signal
 import sys
 import threading
 import time
@@ -15,7 +17,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from common.http_stream import ReuseServer, local_ip, respond_stream
-from drive_state import LABELS, DriveState
+from common.motors import FRAME_TIMEOUT
+from drive_state import ACTIONS, LABELS, DriveState
 from jpeg_stream import extract
 
 PORT = 8090
@@ -25,13 +28,17 @@ class App:
     service = None
 
 
+class CameraUnavailable(Exception):
+    pass
+
+
 class CarService:
     def __init__(self, motors, drive):
         self.motors = motors
         self.drive = drive
         self.motor_lock = threading.Lock()
-        self.frame_lock = threading.Lock()
         self._jpeg = None
+        self._frame_at = None
         self.stop_event = threading.Event()
         self.shown = "stop"
         self.camera_failures = 0
@@ -40,12 +47,12 @@ class CarService:
         return self.stop_event.is_set()
 
     def latest_jpeg(self):
-        with self.frame_lock:
-            return self._jpeg
+        with self.motor_lock:
+            return self._jpeg if self._camera_ready_locked() else None
 
-    def set_jpeg(self, jpeg):
-        with self.frame_lock:
-            self._jpeg = jpeg
+    def _camera_ready_locked(self):
+        return (self._frame_at is not None and
+                self.drive.now() - self._frame_at < FRAME_TIMEOUT)
 
     def _apply_locked(self):
         self.motors.set_signed(*self.drive.command)
@@ -55,51 +62,82 @@ class CarService:
 
     def on_drive(self, action):
         with self.motor_lock:
-            changed = self.drive.set_action(action)
-            if changed:
-                self._apply_locked()
-            return changed
+            if action not in ACTIONS:
+                raise ValueError(action)
+            if action != "stop" and (self.stopped() or not self._camera_ready_locked()):
+                self._set_locked("stop")
+                raise CameraUnavailable
+            return self._set_locked(action)
+
+    def _set_locked(self, action):
+        changed = self.drive.set_action(action)
+        if changed:
+            self._apply_locked()
+        return changed
 
     def note_camera_failure(self):
-        self.camera_failures += 1
-        if self.camera_failures == 5:
-            self.on_drive("stop")
-            return True
-        return False
+        with self.motor_lock:
+            self.camera_failures += 1
+            self._jpeg = None
+            self._frame_at = None
+            self._set_locked("stop")
+            return self.camera_failures == 1
 
-    def note_camera_frame(self, jpeg):
-        self.camera_failures = 0
-        self.set_jpeg(jpeg)
+    def note_camera_frame(self, jpeg, observed=None):
+        with self.motor_lock:
+            if self.stopped():
+                return False
+            recovered = not self._camera_ready_locked()
+            self.camera_failures = 0
+            self._jpeg = jpeg
+            self._frame_at = self.drive.now() if observed is None else observed
+            return recovered
+
+    def shutdown(self):
+        self.stop_event.set()
+        with self.motor_lock:
+            self._jpeg = None
+            self._frame_at = None
+            self._set_locked("stop")
 
     def watchdog(self):
         while not self.stop_event.is_set():
-            changed = False
+            reason = None
             with self.motor_lock:
-                if self.drive.poll():
+                if self.drive.action != "stop" and not self._camera_ready_locked():
+                    self._set_locked("stop")
+                    reason = "摄像头没有新画面，已停车。"
+                elif self.drive.poll():
                     self._apply_locked()
-                    changed = True
-            if changed:
-                print(f"超过 {self.drive.watchdog:.1f} 秒没有指令，已停车。", flush=True)
+                    reason = f"超过 {self.drive.watchdog:.1f} 秒没有指令，已停车。"
+            if reason:
+                print(reason, flush=True)
             self.stop_event.wait(0.05)
 
     def capture_loop(self, camera, encode_jpeg):
+        has_frame = False
         while not self.stop_event.is_set():
+            began = self.drive.now()
             try:
                 frame = camera.read()
+                observed = self.drive.now()
+                jpeg = encode_jpeg(frame) if frame is not None else None
             except Exception as error:
-                print(f"读取摄像头失败：{error}", file=sys.stderr)
                 if self.note_camera_failure():
-                    print("摄像头连续读取失败，已停车。", flush=True)
+                    print(f"无法获取摄像头画面，已停车：{error}", file=sys.stderr)
                 self.stop_event.wait(0.1)
                 continue
-            if frame is None:
+            # 首次启动可能要等待相机预热；没有首帧时，行驶请求始终被拒绝。
+            now = self.drive.now()
+            if (jpeg is None or now - observed >= FRAME_TIMEOUT
+                    or (has_frame and observed - began >= FRAME_TIMEOUT)):
                 if self.note_camera_failure():
-                    print("摄像头连续没有画面，已停车。", flush=True)
+                    print("摄像头未提供可用画面，已停车。", flush=True)
                 self.stop_event.wait(0.05)
                 continue
-            jpeg = encode_jpeg(frame)
-            if jpeg is not None:
-                self.note_camera_frame(jpeg)
+            has_frame = True
+            if self.note_camera_frame(jpeg, observed):
+                print("摄像头画面已就绪，可以连接电脑端。", flush=True)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -139,6 +177,9 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length).decode("ascii", "replace").strip().lower()
         try:
             App.service.on_drive(raw)
+        except CameraUnavailable:
+            self._send(503, "摄像头没有新画面，保持停车。\n".encode(), "text/plain; charset=utf-8")
+            return
         except ValueError:
             App.service.on_drive("stop")
             self._send(400, "无效指令，已停车。\n".encode(), "text/plain; charset=utf-8")
@@ -192,7 +233,7 @@ def run_car(args):
         service.capture_loop(camera, encode_jpeg)
     finally:
         if service is not None:
-            service.stop_event.set()
+            service.shutdown()
         if watchdog is not None:
             watchdog.join(timeout=1)
         if server is not None:
@@ -242,6 +283,10 @@ def self_test():
             return error.code, error.read()
 
     try:
+        jpeg = b"\xff\xd8" + b"jpeg-body" + b"\xff\xd9"
+        assert post("forward")[0] == 503
+        assert post("stop")[0] == 200
+        service.note_camera_frame(jpeg)
         status, body = post("forward")
         assert status == 200 and body == b"ok\n"
         assert motors.commands == [(25, 25)]
@@ -250,13 +295,13 @@ def self_test():
         status, _body = post("fly")
         assert status == 400
         assert motors.commands[-1] == (0, 0)
+        service.note_camera_frame(jpeg)
         post("left")
         assert motors.commands[-1] == (-25, 25)
         time.sleep(0.45)
         assert motors.commands[-1] == (0, 0)
 
-        jpeg = b"\xff\xd8" + b"jpeg-body" + b"\xff\xd9"
-        service.set_jpeg(jpeg)
+        service.note_camera_frame(jpeg)
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/stream", timeout=2) as response:
             data = b""
             deadline = time.monotonic() + 2
@@ -268,15 +313,20 @@ def self_test():
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as response:
             page = response.read().decode()
         assert "POST /drive" in page
-        assert service.note_camera_failure() is False
-        assert service.note_camera_failure() is False
-        assert service.note_camera_failure() is False
-        assert service.note_camera_failure() is False
-        post("right")
+        assert post("right")[0] == 200
         assert service.note_camera_failure() is True
         assert motors.commands[-1] == (0, 0)
+        assert service.note_camera_failure() is False
+        assert service.latest_jpeg() is None
+        assert post("right")[0] == 503
+        assert motors.commands[-1] == (0, 0)
+        service.note_camera_frame(jpeg, service.drive.now() - FRAME_TIMEOUT)
+        assert service.latest_jpeg() is None
+        assert post("right")[0] == 503
+        service.note_camera_frame(jpeg)
+        assert post("right")[0] == 200
     finally:
-        service.stop_event.set()
+        service.shutdown()
         watchdog.join(timeout=1)
         server.shutdown()
         server.server_close()
@@ -295,7 +345,7 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("端口号必须在 1～65535 之间")
-    if args.watchdog < 0.2:
+    if not math.isfinite(args.watchdog) or args.watchdog < 0.2:
         parser.error("失联停车时间不能短于 0.2 秒")
     try:
         DriveState(speed=args.speed, watchdog=args.watchdog)
@@ -309,8 +359,13 @@ def main(argv):
         self_test()
         return 0
     args = parse_args(argv)
+    signal.signal(signal.SIGTERM, terminate)
     run_car(args)
     return 0
+
+
+def terminate(_signum, _frame):
+    raise KeyboardInterrupt
 
 
 if __name__ == "__main__":

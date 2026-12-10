@@ -23,7 +23,7 @@ except ImportError as error:
 
 from common.camera import Camera, add_camera_args
 from common.http_stream import ReuseServer, encode_jpeg, local_ip, respond_stream
-from common.motors import Motors
+from common.motors import FRAME_TIMEOUT, Motors
 from guide import decide, load_config, save_hsv
 
 CONFIG_PATH = Path(__file__).with_name("blue_card.json")
@@ -35,8 +35,51 @@ CONFIRM_FRAMES = 3
 
 class App:
     jpeg = None
+    frame_at = None
     stop_event = threading.Event()
     frame_lock = threading.Lock()
+
+
+class FollowDrive:
+    def __init__(self, motors, stop_event, now=time.monotonic):
+        self.motors = motors
+        self.stop_event = stop_event
+        self.now = now
+        self.lock = threading.Lock()
+        self.deadline = None
+
+    def apply(self, left, right, frame_at):
+        with self.lock:
+            deadline = frame_at + FRAME_TIMEOUT
+            if self.stop_event.is_set() or self.now() >= deadline:
+                self._stop_locked()
+                return False
+            self.motors.set_signed(left, right)
+            self.deadline = deadline
+            return True
+
+    def _stop_locked(self):
+        self.deadline = None
+        self.motors.stop()
+
+    def stop(self):
+        with self.lock:
+            self._stop_locked()
+
+    def poll(self):
+        with self.lock:
+            if self.deadline is not None and self.now() >= self.deadline:
+                self._stop_locked()
+                return True
+        return False
+
+    def watch(self):
+        try:
+            while not self.stop_event.wait(0.05):
+                if self.poll():
+                    print("超过 0.5 秒没有新视觉指令，已停车。", flush=True)
+        finally:
+            self.stop()
 
 
 def find_blue(frame, lower, upper):
@@ -115,7 +158,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/stream":
             def latest():
                 with App.frame_lock:
-                    return App.jpeg
+                    if App.frame_at is not None and time.monotonic() - App.frame_at < FRAME_TIMEOUT:
+                        return App.jpeg
+                    return None
 
             respond_stream(self, latest, App.stop_event.is_set)
             return
@@ -135,12 +180,13 @@ class Handler(BaseHTTPRequestHandler):
         super().log_message(fmt, *args)
 
 
-def publish(frame):
+def publish(frame, observed):
     jpeg = encode_jpeg(frame)
     if jpeg is None:
         return
     with App.frame_lock:
         App.jpeg = jpeg
+        App.frame_at = observed
 
 
 def follow(camera, motors, config, preview, ultrasonic):
@@ -155,12 +201,16 @@ def follow(camera, motors, config, preview, ultrasonic):
         print(f"预览画面：python3 extensions/manual/desktop.py {address} --view", flush=True)
 
     seen = 0
-    misses = 0
     last_status = ""
     last_print = 0.0
     cached_distance = None
     last_range = 0.0
     started = time.monotonic()
+    last_frame = None
+    drive = FollowDrive(motors, App.stop_event) if motors is not None else None
+    watchdog = threading.Thread(target=drive.watch, daemon=True) if drive is not None else None
+    if watchdog is not None:
+        watchdog.start()
     try:
         while not App.stop_event.is_set():
             began = time.monotonic()
@@ -168,17 +218,24 @@ def follow(camera, motors, config, preview, ultrasonic):
                 frame = camera.read()
             except Exception as error:
                 print(f"读取摄像头失败：{error}", file=sys.stderr)
-                if motors is not None:
-                    motors.stop()
+                if drive is not None:
+                    drive.stop()
                 break
-            if frame is None:
-                misses += 1
-                if misses >= 5 and motors is not None:
-                    motors.stop()
-                    seen = 0
+            observed = time.monotonic()
+            if frame is None or observed - began >= FRAME_TIMEOUT:
+                if drive is not None:
+                    drive.stop()
+                seen = 0
+                last_frame = None
+                if preview:
+                    with App.frame_lock:
+                        App.jpeg = None
+                        App.frame_at = None
                 App.stop_event.wait(0.05)
                 continue
-            misses = 0
+            if last_frame is None or observed - last_frame >= FRAME_TIMEOUT:
+                seen = 0
+            last_frame = observed
             height, width = frame.shape[:2]
             cx, cy, area, mask, contour = find_blue(frame, config["hsv_lower"], config["hsv_upper"])
             distance = None
@@ -190,26 +247,29 @@ def follow(camera, motors, config, preview, ultrasonic):
                 distance = cached_distance
             left, right, status = decide(cx, area, width, height, distance, config)
             moving = left != 0 or right != 0
-            if motors is not None and now - started < ARM_SECONDS:
-                motors.stop()
+            if drive is not None and now - started < ARM_SECONDS:
+                drive.stop()
                 seen = 0
                 moving = False
                 status = "准备中，尚未驱动"
-            elif motors is None:
+            elif drive is None:
                 seen = CONFIRM_FRAMES if moving else 0
             elif not moving:
                 seen = 0
-                motors.stop()
+                drive.stop()
             else:
                 seen += 1
                 if seen >= CONFIRM_FRAMES:
-                    motors.set_signed(left, right)
+                    if not drive.apply(left, right, observed):
+                        seen = 0
+                        moving = False
+                        status = "视觉结果超时，停车"
                 else:
-                    motors.stop()
+                    drive.stop()
                     status = status + "（确认中）"
                     moving = False
             if preview:
-                publish(annotate(frame, mask, contour, cx, cy, moving, config))
+                publish(annotate(frame, mask, contour, cx, cy, moving, config), observed)
             if status != last_status or now - last_print >= 1:
                 print(status, flush=True)
                 last_status = status
@@ -219,6 +279,8 @@ def follow(camera, motors, config, preview, ultrasonic):
                 App.stop_event.wait(remain)
     finally:
         App.stop_event.set()
+        if watchdog is not None:
+            watchdog.join()
         if server is not None:
             server.shutdown()
             server.server_close()
@@ -228,7 +290,35 @@ def request_stop(_signum, _frame):
     App.stop_event.set()
 
 
+def self_test():
+    class FakeMotors:
+        command = (0, 0)
+
+        def set_signed(self, left, right):
+            self.command = (left, right)
+
+        def stop(self):
+            self.command = (0, 0)
+
+    now = [0.0]
+    motors = FakeMotors()
+    event = threading.Event()
+    drive = FollowDrive(motors, event, now=lambda: now[0])
+    assert drive.apply(25, 20, 0)
+    assert motors.command == (25, 20)
+    now[0] = FRAME_TIMEOUT + 0.1
+    assert drive.poll() and motors.command == (0, 0)
+    assert not drive.apply(25, 25, 0)
+    assert drive.apply(24, 25, now[0])
+    event.set()
+    assert not drive.apply(25, 25, now[0]) and motors.command == (0, 0)
+    print("跟随视觉超时停车自测通过")
+
+
 def main(argv):
+    if argv == ["--self-test"]:
+        self_test()
+        return 0
     parser = argparse.ArgumentParser(description="纯蓝卡纸跟随")
     parser.add_argument("--sample", action="store_true", help="把画面中央的蓝卡写入 HSV 配置后退出")
     parser.add_argument("--look", action="store_true", help="只识别并推出预览，不驱动电机")

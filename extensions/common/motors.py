@@ -3,6 +3,9 @@
 import time
 
 
+FRAME_TIMEOUT = 0.5
+
+
 class Motors:
     """BCM 编号与任务 12 的 WiringPi 1～6 一致。
 
@@ -90,4 +93,6 @@ class Motors:
             self.pwm_a.stop()
             self.pwm_b.stop()
         finally:
+            # rpi-lgpio 会再次停止正被释放的 PWM 对象，此时 GPIO 句柄须仍然有效。
+            self.pwm_a = self.pwm_b = None
             self.GPIO.cleanup()

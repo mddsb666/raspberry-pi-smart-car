@@ -20,7 +20,11 @@
 | 20 舵机 | 检查 PCA9685，在通道 12 小幅转动探头 | [servo_test.c](task20/servo_test.c) | 地址 `0x40` 和通道 12 已实测，测试结束关闭该通道输出 |
 | 21 红外解码 | 用 GPIO 4 接收遥控器信号并读取 NEC 扫描码 | [NEC 按键映射](task21/car-course-nec.toml) | 五个按键已解码，接收驱动及映射已配置开机加载 |
 | 22 红外遥控行驶 | 先显示动作，再启用限速行驶 | [ircontrol.c](task22/ircontrol.c) | 实车遥控已由现场确认；重启导致接收失效后已恢复驱动 |
-| 23 起 网络控制等 | 在同一局域网内继续验证 TCP、网页和摄像头控制 | [早期修复代码](previous-fixes/) | TCP 和 Flask 修复版本已保留，后续课程验收待做 |
+| 23 网络编程基础 | 检查局域网连接，验证 IPv4 转换、TCP、UDP 和非阻塞 I/O | [代码](task23/net_echo.c) · [实验记录](task23/README.md) | 实测双向 ping、SSH、TCP 和 UDP 回显通过，已触发非阻塞等待 |
+| 24 Wi-Fi 控制小车 | 用电脑或手机网页发送方向和停车指令 | [服务端](task24/server.py) · [实验记录](task24/README.md) | 实车端执行了全部四个方向，自动停车日志及停车接口回执正常 |
+| 25 Wi-Fi 控制摄像头云台 | 用网页让摄像头云台转动、手动调角和回中 | [服务端](task25/server.py) · [实验记录](task25/README.md) | 两轴均可在标称 0°～180° 内缓动，实车中位为左右 80°、上下 10° |
+| 26 手机网页行驶与云台控制 | 从手机同一网页控制方向、停车和云台 | [Bottle 服务](task26/main.py) · [实验记录](task26/README.md) | 手机实车通过，车轮与两路云台均有响应，停车和关闭输出已核验 |
+| 27–28 演示评分与项目总结 | 按验收要求准备演示与总结 | 本仓库实验记录 | 待进行 |
 | 拓展 桌面手动 | 电脑窗口看摄像头，按住 W/A/S/D 行驶，松开停车 | [车端](extensions/manual/car_server.py) · [电脑端](extensions/manual/desktop.py) | 代码已完成，待实车验收 |
 | 拓展 蓝卡跟随 | 识别纯蓝卡纸并跟随，丢失或色块过大时停车 | [跟随](extensions/follow/follow_blue.py) · [说明](extensions/README.md) | 代码已完成，待实车验收 |
 
@@ -105,7 +109,7 @@ gpio_ir_recv rc-empty /etc/rc_keymaps/car-course-nec.toml
 ## 早期修复代码
 
 - [循迹脚本](previous-fixes/line-following/xj.py) 使用 RPi.GPIO，包含边沿检测和速度调整。闭环赛道验收待做。
-- [TCP 控制](previous-fixes/tcp-control/) 在约 700 毫秒内收不到有效指令时停车。联网实验继续从任务 23 开始。
+- [早期 TCP 控制](previous-fixes/tcp-control/) 在约 700 毫秒内收不到有效指令时停车。任务 24 本次验收使用[网页控制版](task24/README.md)。
 - [Flask 网页控制](previous-fixes/web-control/) 使用 Flask 和 RPi.GPIO，提供方向控制和摇杆接口，失联超时为 0.7 秒。网页视频需要独立的 8080 端口视频流。控制接口没有身份认证，只在受信任的实验局域网使用。
 - [早期避障源码](previous-fixes/legacy-obstacle/bz.c) 留作回看。复现实验时采用已按这台小车标定的 [任务 16 版本](task16/bz.c)。
 
