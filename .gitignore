@@ -1,0 +1,14 @@
+/build/
+__pycache__/
+*.py[cod]
+*.o
+*.exe
+*.img
+*.img.xz
+.env
+.env.*
+wpa_supplicant.conf
+known_hosts
+*.pem
+*.key
+*.bak

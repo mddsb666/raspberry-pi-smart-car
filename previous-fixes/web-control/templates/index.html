@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>摇杆小车</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body{font-family:Arial;text-align:center;margin:0;padding:20px;background:#f5f5f5}
+#video{width:90%;max-width:640px;border:1px solid #ccc;border-radius:6px;margin-bottom:20px}
+#joystick{position:relative;width:160px;height:160px;margin:0 auto;border:4px solid #007bff;border-radius:50%;cursor:pointer;touch-action:none}
+#knob{position:absolute;width:40px;height:40px;background:#007bff;border-radius:50%;top:60px;left:60px;transform:translate(-50%,-50%)}
+#speed{width:90%;max-width:300px;margin:20px 0}
+</style>
+</head>
+<body>
+<h2>摇杆 + 摄像头</h2>
+<img id="video" src="http://{{ request.host.split(':')[0] }}:8080/?action=stream" alt="Camera">
+<input id="speed" type="range" min="0" max="100" value="20">
+<div id="joystick"><div id="knob"></div></div>
+<script>
+
+const stick = document.getElementById('joystick');
+const knob = document.getElementById('knob');
+const slider = document.getElementById('speed');
+let active = false, x = 0, y = 0, pending = false;
+let generation = 0;
+async function send() {
+    if (pending) return;
+    pending = true;
+    const sentGeneration = generation;
+    try {
+        const response = await fetch('/joystick', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({x,y,speed:Number(slider.value)})
+        });
+        if (!response.ok) stop(false);
+    } catch (_) { stop(false); }
+    finally {
+        pending = false;
+        if (sentGeneration !== generation && !active) send();
+    }
+}
+function stop(transmit = true) {
+    if (active || x || y) generation++;
+    active = false; x = 0; y = 0;
+    knob.style.left = '50%'; knob.style.top = '50%';
+    if (transmit) send();
+}
+function update(e) {
+    const r = stick.getBoundingClientRect();
+    let dx = e.clientX-r.left-r.width/2, dy = e.clientY-r.top-r.height/2;
+    const radius = r.width/2, length = Math.hypot(dx,dy);
+    if (length>radius) { dx*=radius/length; dy*=radius/length; }
+    x=dx/radius; y=-dy/radius;
+    knob.style.left=(r.width/2+dx)+'px'; knob.style.top=(r.height/2+dy)+'px';
+}
+stick.addEventListener('pointerdown',e=>{
+    e.preventDefault(); active=true; stick.setPointerCapture(e.pointerId); update(e); send();
+});
+stick.addEventListener('pointermove',e=>{ if(active) update(e); });
+stick.addEventListener('pointerup',()=>stop());
+stick.addEventListener('pointercancel',()=>stop());
+stick.addEventListener('lostpointercapture',()=>stop());
+window.addEventListener('blur',()=>stop());
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
+setInterval(()=>{if(active)send();},200);
+stop();
+
+</script>
+</body>
+</html>

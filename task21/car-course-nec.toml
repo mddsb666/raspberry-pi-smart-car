@@ -1,0 +1,11 @@
+[[protocols]]
+name = "car-course-nec"
+protocol = "nec"
+variant = "nec"
+
+[protocols.scancodes]
+0x18 = "KEY_NUMERIC_2"
+0x52 = "KEY_NUMERIC_8"
+0x08 = "KEY_NUMERIC_4"
+0x5a = "KEY_NUMERIC_6"
+0x1c = "KEY_NUMERIC_5"
