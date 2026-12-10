@@ -2,6 +2,7 @@
 """识别纯蓝卡纸并跟随。丢失、太小或太近时停车。"""
 
 import argparse
+import os
 import sys
 import threading
 import time
@@ -25,6 +26,7 @@ from common.camera import Camera, add_camera_args
 from common.http_stream import ReuseServer, encode_jpeg, local_ip, respond_stream
 from common.motors import FRAME_TIMEOUT, Motors
 from guide import decide, load_config, save_hsv
+from tilt import CENTER as TILT_CENTER, CHANNEL as TILT_CHANNEL, TiltFollow, next_angle
 
 CONFIG_PATH = Path(__file__).with_name("blue_card.json")
 PORT = 8090
@@ -189,7 +191,7 @@ def publish(frame, observed):
         App.frame_at = observed
 
 
-def follow(camera, motors, config, preview, ultrasonic):
+def follow(camera, motors, config, preview, ultrasonic, tilt=None):
     server = None
     if preview:
         try:
@@ -209,8 +211,11 @@ def follow(camera, motors, config, preview, ultrasonic):
     last_frame = None
     drive = FollowDrive(motors, App.stop_event) if motors is not None else None
     watchdog = threading.Thread(target=drive.watch, daemon=True) if drive is not None else None
+    tilt_worker = threading.Thread(target=tilt.run, daemon=True) if tilt is not None else None
     if watchdog is not None:
         watchdog.start()
+    if tilt_worker is not None:
+        tilt_worker.start()
     try:
         while not App.stop_event.is_set():
             began = time.monotonic()
@@ -227,6 +232,8 @@ def follow(camera, motors, config, preview, ultrasonic):
                     drive.stop()
                 seen = 0
                 last_frame = None
+                if tilt is not None:
+                    tilt.observe(None, 0, observed)
                 if preview:
                     with App.frame_lock:
                         App.jpeg = None
@@ -270,6 +277,8 @@ def follow(camera, motors, config, preview, ultrasonic):
                     moving = False
             if preview:
                 publish(annotate(frame, mask, contour, cx, cy, moving, config), observed)
+            if tilt is not None:
+                tilt.observe(cy if moving else None, height, observed)
             if status != last_status or now - last_print >= 1:
                 print(status, flush=True)
                 last_status = status
@@ -281,6 +290,8 @@ def follow(camera, motors, config, preview, ultrasonic):
         App.stop_event.set()
         if watchdog is not None:
             watchdog.join()
+        if tilt_worker is not None:
+            tilt_worker.join()
         if server is not None:
             server.shutdown()
             server.server_close()
@@ -312,6 +323,12 @@ def self_test():
     assert drive.apply(24, 25, now[0])
     event.set()
     assert not drive.apply(25, 25, now[0]) and motors.command == (0, 0)
+    assert next_angle(10, 120, 240) == 10
+    assert next_angle(10, 60, 240) == 7
+    assert next_angle(10, 180, 240) == 13
+    assert next_angle(10, 180, 240, reverse=True) == 7
+    assert next_angle(1, 60, 240) == 0
+    assert next_angle(29, 180, 240) == 30
     print("跟随视觉超时停车自测通过")
 
 
@@ -324,13 +341,22 @@ def main(argv):
     parser.add_argument("--look", action="store_true", help="只识别并推出预览，不驱动电机")
     parser.add_argument("--preview", action="store_true", help="跟随的同时推出带标记的画面")
     parser.add_argument("--ultrasonic", action="store_true", help="启用尚未校准的超声波，小于配置距离时停车")
+    parser.add_argument("--tilt", action="store_true", help="用 PW14 追踪蓝卡的上下位置")
+    parser.add_argument("--reverse-tilt", action="store_true", help="反转上下轴跟随方向")
+    parser.add_argument("--servo", type=Path, default=ROOT.parent / "task25" / "servo_angle",
+                        help="上下轴使用的舵机程序路径")
     parser.add_argument("--config", default=str(CONFIG_PATH))
     add_camera_args(parser)
     args = parser.parse_args(argv)
-    if args.sample and (args.look or args.preview or args.ultrasonic):
+    if args.sample and (args.look or args.preview or args.ultrasonic or args.tilt):
         raise SystemExit("--sample 只采样，不能同时跟随或预览。")
     if args.look and args.preview:
         raise SystemExit("请只选一个：--look 只看不走，--preview 边走边看。")
+    if args.look and args.tilt:
+        raise SystemExit("观察模式保持舵机静止，使用 --preview --tilt 进行实车跟随。")
+    servo = args.servo.resolve() if args.tilt else None
+    if servo is not None and not (servo.is_file() and os.access(servo, os.X_OK)):
+        raise SystemExit("找不到可执行的舵机程序，请通过 --servo 指定路径。")
 
     import signal
     signal.signal(signal.SIGINT, request_stop)
@@ -341,6 +367,8 @@ def main(argv):
     config = load_config(args.config)
     camera = Camera(width, height, rotate=args.rotate, mirror=args.mirror)
     motors = None
+    i2c = None
+    tilt = None
     sampled = False
     try:
         if args.sample:
@@ -348,17 +376,30 @@ def main(argv):
             sampled = True
             return 0
         if not args.look:
+            if servo is not None:
+                import fcntl
+
+                try:
+                    i2c = Path("/dev/i2c-1").open("rb")
+                    fcntl.flock(i2c, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as error:
+                    raise SystemExit(f"无法使用云台接口，请先退出其他云台控制程序：{error}") from error
+                tilt = TiltFollow(servo, App.stop_event, args.reverse_tilt)
+                print(f"云台上下跟随使用 PW{TILT_CHANNEL}，中位 {TILT_CENTER}°。", flush=True)
             motors = Motors()
             if args.ultrasonic:
                 motors.enable_range()
             print("1 秒后开始跟随。蓝卡放在车前约 40～80 厘米，周围留出空地。Ctrl+C 停车。", flush=True)
         else:
             print("只观察蓝卡，电机不会转动。Ctrl+C 退出。", flush=True)
-        follow(camera, motors, config, preview=args.look or args.preview, ultrasonic=args.ultrasonic and motors is not None)
+        follow(camera, motors, config, preview=args.look or args.preview,
+               ultrasonic=args.ultrasonic and motors is not None, tilt=tilt)
     finally:
         App.stop_event.set()
         if motors is not None:
             motors.close()
+        if i2c is not None:
+            i2c.close()
         camera.close()
         if sampled:
             print("采样结束。", flush=True)
