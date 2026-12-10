@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""识别纯蓝卡纸并跟随。丢失、太小或太近时停车。"""
+"""识别蓝卡、黑卡或手掌并跟随。丢失、太小或太近时停车。"""
 
 import argparse
 import os
 import sys
 import threading
 import time
+from functools import partial
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -28,7 +29,8 @@ from common.motors import FRAME_TIMEOUT, Motors
 from guide import decide, load_config, save_hsv
 from tilt import CENTER as TILT_CENTER, CHANNEL as TILT_CHANNEL, TiltFollow, next_angle
 
-CONFIG_PATH = Path(__file__).with_name("blue_card.json")
+TARGET_LABELS = {"blue": "蓝卡", "black": "黑卡", "palm": "手掌"}
+PALM_MODEL = Path(__file__).with_name("palm_detection_lite.tflite")
 PORT = 8090
 LOOP_SECONDS = 0.1
 ARM_SECONDS = 1.0
@@ -40,6 +42,7 @@ class App:
     frame_at = None
     stop_event = threading.Event()
     frame_lock = threading.Lock()
+    target_label = TARGET_LABELS["blue"]
 
 
 class FollowDrive:
@@ -84,7 +87,7 @@ class FollowDrive:
             self.stop()
 
 
-def find_blue(frame, lower, upper):
+def find_card(frame, lower, upper, *, ignore_border=False):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, np.array(lower, np.uint8), np.array(upper, np.uint8))
     kernel = np.ones((5, 5), np.uint8)
@@ -92,6 +95,14 @@ def find_blue(frame, lower, upper):
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
     found = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     contours = found[-2]
+    if ignore_border:
+        height, width = frame.shape[:2]
+        interior = []
+        for contour in contours:
+            x, y, box_width, box_height = cv2.boundingRect(contour)
+            if x > 1 and y > 1 and x + box_width < width - 1 and y + box_height < height - 1:
+                interior.append(contour)
+        contours = interior
     if not contours:
         return None, None, 0, mask, None
     contour = max(contours, key=cv2.contourArea)
@@ -116,13 +127,13 @@ def annotate(frame, mask, contour, cx, cy, moving, config):
         x, y, box_width, box_height = cv2.boundingRect(contour)
         cv2.rectangle(frame, (x, y), (x + box_width, y + box_height), color, 2)
         cv2.circle(frame, (cx, cy), 5, color, -1)
-    if width >= 160 and height >= 120:
+    if mask is not None and width >= 160 and height >= 120:
         small = cv2.cvtColor(cv2.resize(mask, (160, 120)), cv2.COLOR_GRAY2BGR)
         frame[0:120, 0:160] = small
     return frame
 
 
-def sample_card(camera, config_path):
+def sample_card(camera, config_path, target):
     frame = None
     for _ in range(10):
         frame = camera.read()
@@ -136,18 +147,25 @@ def sample_card(camera, config_path):
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     hue, saturation, value = (float(item) for item in np.median(hsv.reshape(-1, 3), axis=0))
     print(f"中央区域 HSV 中位数：H={hue:.0f} S={saturation:.0f} V={value:.0f}")
-    if not 80 <= hue <= 145 or saturation < 50:
-        raise SystemExit("中央区域不像蓝色卡纸。请把蓝卡充满画面中央，并避开蓝衣服和蓝色背景后重试。")
-    lower = [
-        max(80, int(round(hue)) - 12),
-        max(40, int(round(saturation)) - 50),
-        max(30, int(round(value)) - 70),
-    ]
-    upper = [min(145, int(round(hue)) + 12), 255, 255]
+    if target == "black":
+        bright_edge = float(np.percentile(hsv[:, :, 2], 90))
+        if bright_edge > 95:
+            raise SystemExit("中央区域偏亮。请用哑光黑卡遮住画面中央，避开反光后重试。")
+        lower = [0, 0, 0]
+        upper = [179, 255, max(30, int(round(bright_edge)) + 10)]
+    else:
+        if not 80 <= hue <= 145 or saturation < 50:
+            raise SystemExit("中央区域不像蓝色卡纸。请把蓝卡充满画面中央，并避开蓝衣服和蓝色背景后重试。")
+        lower = [
+            max(80, int(round(hue)) - 12),
+            max(40, int(round(saturation)) - 50),
+            max(30, int(round(value)) - 70),
+        ]
+        upper = [min(145, int(round(hue)) + 12), 255, 255]
     save_hsv(config_path, lower, upper)
     print(f"已写入 {config_path}")
     print(f"HSV 下限 {lower}，上限 {upper}")
-    print("下一步先运行：python3 extensions/follow/follow_blue.py --look")
+    print(f"下一步先运行：python3 extensions/follow/follow_blue.py --target {target} --look")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -167,7 +185,7 @@ class Handler(BaseHTTPRequestHandler):
             respond_stream(self, latest, App.stop_event.is_set)
             return
         if path == "/":
-            body = "蓝卡跟随预览。\n画面：/stream\n这个服务不接受行驶指令。\n".encode()
+            body = f"{App.target_label}跟随预览。\n画面：/stream\n这个服务不接受行驶指令。\n".encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -191,7 +209,8 @@ def publish(frame, observed):
         App.frame_at = observed
 
 
-def follow(camera, motors, config, preview, ultrasonic, tilt=None):
+def follow(camera, motors, config, preview, ultrasonic, tilt=None, *, target, detect):
+    App.target_label = TARGET_LABELS[target]
     server = None
     if preview:
         try:
@@ -244,7 +263,7 @@ def follow(camera, motors, config, preview, ultrasonic, tilt=None):
                 seen = 0
             last_frame = observed
             height, width = frame.shape[:2]
-            cx, cy, area, mask, contour = find_blue(frame, config["hsv_lower"], config["hsv_upper"])
+            cx, cy, area, mask, contour = detect(frame)
             distance = None
             now = time.monotonic()
             if ultrasonic and now - last_range >= 0.3:
@@ -252,7 +271,7 @@ def follow(camera, motors, config, preview, ultrasonic, tilt=None):
                 last_range = now
             if ultrasonic:
                 distance = cached_distance
-            left, right, status = decide(cx, area, width, height, distance, config)
+            left, right, status = decide(cx, area, width, height, distance, config, App.target_label)
             moving = left != 0 or right != 0
             if drive is not None and now - started < ARM_SECONDS:
                 drive.stop()
@@ -329,25 +348,50 @@ def self_test():
     assert next_angle(10, 180, 240, reverse=True) == 7
     assert next_angle(1, 60, 240) == 0
     assert next_angle(29, 180, 240) == 30
-    print("跟随视觉超时停车自测通过")
+
+    black_config = load_config(Path(__file__).with_name("black_card.json"))
+    frame = np.full((240, 320, 3), 235, dtype=np.uint8)
+    frame[:, :30] = 0
+    frame[36:66, 65:95] = 20
+    frame[95:170, 135:185] = (200, 25, 25)
+    cx, cy, area, _, _ = find_card(
+        frame, black_config["hsv_lower"], black_config["hsv_upper"], ignore_border=True
+    )
+    assert (cx, cy) == (79, 50)
+    assert area / (320 * 240) < 0.02
+    left, right, _ = decide(cx, area, 320, 240, None, black_config, "黑卡")
+    assert 0 < left < right
+    assert next_angle(TILT_CENTER, cy, 240) < TILT_CENTER
+    frame[36:66, 65:95] = 235
+    cx, cy, area, _, _ = find_card(
+        frame, black_config["hsv_lower"], black_config["hsv_upper"], ignore_border=True
+    )
+    assert (cx, cy) == (None, None)
+    assert decide(cx, area, 320, 240, None, black_config, "黑卡")[:2] == (0, 0)
+    print("跟随视觉、远处黑卡和超时停车自测通过")
 
 
 def main(argv):
     if argv == ["--self-test"]:
         self_test()
         return 0
-    parser = argparse.ArgumentParser(description="纯蓝卡纸跟随")
-    parser.add_argument("--sample", action="store_true", help="把画面中央的蓝卡写入 HSV 配置后退出")
+    parser = argparse.ArgumentParser(description="卡纸或手掌跟随")
+    parser.add_argument("--target", choices=TARGET_LABELS, default="blue", help="选择跟随目标，默认 blue")
+    parser.add_argument("--sample", action="store_true", help="把画面中央的卡纸颜色写入 HSV 配置后退出")
     parser.add_argument("--look", action="store_true", help="只识别并推出预览，不驱动电机")
     parser.add_argument("--preview", action="store_true", help="跟随的同时推出带标记的画面")
     parser.add_argument("--ultrasonic", action="store_true", help="启用尚未校准的超声波，小于配置距离时停车")
-    parser.add_argument("--tilt", action="store_true", help="用 PW14 追踪蓝卡的上下位置")
+    parser.add_argument("--tilt", action="store_true", help="用 PW14 追踪目标的上下位置")
     parser.add_argument("--reverse-tilt", action="store_true", help="反转上下轴跟随方向")
     parser.add_argument("--servo", type=Path, default=ROOT.parent / "task25" / "servo_angle",
                         help="上下轴使用的舵机程序路径")
-    parser.add_argument("--config", default=str(CONFIG_PATH))
+    parser.add_argument("--config", type=Path, help="指定 HSV 和跟随参数的配置文件")
+    parser.add_argument("--palm-model", type=Path, default=PALM_MODEL, help="手掌检测 TFLite 模型路径")
     add_camera_args(parser)
     args = parser.parse_args(argv)
+    uses_color = args.target != "palm"
+    if args.sample and not uses_color:
+        parser.error("手掌模式使用已训练的模型，无需采样。")
     if args.sample and (args.look or args.preview or args.ultrasonic or args.tilt):
         raise SystemExit("--sample 只采样，不能同时跟随或预览。")
     if args.look and args.preview:
@@ -364,7 +408,26 @@ def main(argv):
 
     width = args.width or 320
     height = args.height or 240
-    config = load_config(args.config)
+    target_label = TARGET_LABELS[args.target]
+    default_config = f"{args.target}_card.json" if uses_color else "palm.json"
+    config_path = args.config or Path(__file__).with_name(default_config)
+    config = load_config(config_path, uses_color=uses_color)
+    if uses_color:
+        detect = partial(
+            find_card, lower=config["hsv_lower"], upper=config["hsv_upper"],
+            ignore_border=args.target == "black",
+        )
+    else:
+        from palm import PalmDetector
+
+        if not args.palm_model.is_file():
+            parser.error(f"找不到手掌模型 {args.palm_model}，请按 extensions/README.md 下载。")
+        try:
+            detect = PalmDetector(args.palm_model)
+        except ImportError as error:
+            raise SystemExit("手掌模式需要 tflite-runtime，请使用 extensions/README.md 中的 Python 环境。") from error
+        except (OSError, RuntimeError, ValueError) as error:
+            raise SystemExit(f"无法加载手掌模型：{error}") from error
     camera = Camera(width, height, rotate=args.rotate, mirror=args.mirror)
     motors = None
     i2c = None
@@ -372,7 +435,7 @@ def main(argv):
     sampled = False
     try:
         if args.sample:
-            sample_card(camera, args.config)
+            sample_card(camera, config_path, args.target)
             sampled = True
             return 0
         if not args.look:
@@ -389,11 +452,11 @@ def main(argv):
             motors = Motors()
             if args.ultrasonic:
                 motors.enable_range()
-            print("1 秒后开始跟随。蓝卡放在车前约 40～80 厘米，周围留出空地。Ctrl+C 停车。", flush=True)
+            print(f"1 秒后开始跟随。目标为{target_label}，请留出空地。Ctrl+C 停车。", flush=True)
         else:
-            print("只观察蓝卡，电机不会转动。Ctrl+C 退出。", flush=True)
+            print(f"只观察{target_label}，电机不会转动。Ctrl+C 退出。", flush=True)
         follow(camera, motors, config, preview=args.look or args.preview,
-               ultrasonic=args.ultrasonic and motors is not None, tilt=tilt)
+               ultrasonic=args.ultrasonic and motors is not None, tilt=tilt, target=args.target, detect=detect)
     finally:
         App.stop_event.set()
         if motors is not None:
@@ -404,9 +467,9 @@ def main(argv):
         if sampled:
             print("采样结束。", flush=True)
         elif motors is not None:
-            print("蓝卡跟随已退出，电机已停止。", flush=True)
+            print(f"{target_label}跟随已退出，电机已停止。", flush=True)
         else:
-            print("蓝卡观察已退出。", flush=True)
+            print(f"{target_label}观察已退出。", flush=True)
     return 0
 
 

@@ -1,0 +1,7 @@
+{
+  "min_area_ratio": 0.008,
+  "max_area_ratio": 0.16,
+  "deadzone": 0.18,
+  "speed": 25,
+  "stop_distance_cm": 30
+}

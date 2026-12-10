@@ -4,11 +4,11 @@
 
 蓝卡选纯蓝色卡纸，竖着举在镜头前。树莓派 3B+ 用颜色跟踪就能跟上，不依赖神经网络。蓝色也和黑线、灰地砖、木地板、皮肤以及车上的红绿指示灯区分开。画面里不要有第二块大面积蓝色，操作时不要穿蓝衣服。
 
-这些程序还没有在这台小车上验收。下面的命令都在项目根目录执行。
+已在树莓派上验证桌面摄像头、黑卡预览和手掌观察模式。自动跟随的行驶稳定性待复测。下面的命令都在项目根目录执行。
 
 ## 不要同时运行的程序
 
-同一时间只开一个会占用电机或摄像头的程序。开始前退出红外遥控、任务 16 避障、Flask 网页控制和别的推流程序。桌面手动和蓝卡跟随也不能一起开，二者都使用 8090 端口。
+同一时间只开一个会占用电机或摄像头的程序。开始前退出红外遥控、任务 16 避障、Flask 网页控制和别的推流程序。桌面手动和视觉跟随都使用 8090 端口。
 
 控制接口没有身份认证，只在实验热点里使用。找小车 IP 的方法和 [主说明里的热点与 SSH](../README.md#热点与-ssh) 相同。
 
@@ -41,7 +41,7 @@ python3 extensions/follow/guide.py
 python3 extensions/follow/follow_blue.py --self-test
 ~~~
 
-五条命令都应打印“自测通过”。最后一项需要 OpenCV 和 NumPy，只验证跟随停车计时，摄像头和电机保持静止。
+五条命令都应打印“自测通过”。最后一项需要 OpenCV 和 NumPy，使用模拟画面验证黑卡识别、转向、俯仰和超时停车。
 
 ## 桌面手动控制
 
@@ -138,6 +138,54 @@ python3 extensions/follow/follow_blue.py --preview --tilt
 
 任务 17 的超声波已经能读到回波，但读数仍会跳变，固定距离也还没校准，所以跟随默认不用它。确认测距稳定后，可以加 `--ultrasonic`。一次有效读数低于 30 厘米就停车；读数超时不当成障碍，避免没有回波时一直停车。
 
+## 黑卡跟随
+
+用哑光黑卡，在明亮、浅色的背景前测试。先在树莓派运行观察模式，再在电脑上用 `--view` 查看框选结果。
+
+~~~bash
+python3 extensions/follow/follow_blue.py --target black --look
+~~~
+
+黑卡默认按 HSV 亮度识别，忽略与画面边缘相连的暗区。黑衣服和阴影也可能被识别出来。若灯光下黑卡识别不稳，先退出预览，用黑卡填满画面中央，运行 `python3 extensions/follow/follow_blue.py --target black --sample`，再重新预览。
+
+确认框能稳定套住黑卡后，先用 Ctrl+C 结束观察，再启动实车跟随。
+
+~~~bash
+python3 extensions/follow/follow_blue.py --target black --preview --tilt
+~~~
+
+黑卡参数在 [black_card.json](follow/black_card.json)。最小触发面积为画面的 0.8%，连续识别三帧后可起步。触发距离随卡片大小和光线变化。车轮负责转向，PW14 负责上下跟随。丢失目标或色块达到画面 45% 时停车。
+
+## 手掌跟随
+
+手掌模式用 [MediaPipe 轻量手掌模型](https://github.com/google-ai-edge/mediapipe/blob/master/docs/solutions/hands.md)。测试时先让一只张开的手掌面向镜头。电脑端仍用 `desktop.py 小车IP --view` 看预览。
+
+首次安装时，在树莓派上执行以下命令。已有环境和模型可直接使用。
+
+~~~bash
+mkdir -p ~/.local/share/car-course
+python3 -m venv --without-pip --system-site-packages ~/.local/share/car-course/palm-venv
+python3 -m pip --python ~/.local/share/car-course/palm-venv install --no-deps tflite-runtime==2.14.0
+curl -fL https://storage.googleapis.com/mediapipe-assets/palm_detection_lite.tflite -o extensions/follow/palm_detection_lite.tflite
+printf '%s\n' 'e9a4aaddf90dda56a87235303cf00e4c2d3fb28725f68fd88772997dac905c18  extensions/follow/palm_detection_lite.tflite' | sha256sum -c -
+~~~
+
+先运行观察模式，检查左右、上下移动手掌时框是否跟着走，移开手掌后框应消失。
+
+~~~bash
+~/.local/share/car-course/palm-venv/bin/python extensions/follow/follow_blue.py --target palm --look
+~~~
+
+确认框选稳定后，先按 Ctrl+C 结束观察，再在空旷地面启动实车跟随。
+
+~~~bash
+~/.local/share/car-course/palm-venv/bin/python extensions/follow/follow_blue.py --target palm --preview --tilt
+~~~
+
+连续识别三帧后才开始驱动。车轮修正左右偏差，PW14 修正上下偏差。拿开手掌或画面超时时停车。面积阈值和速度可在 [palm.json](follow/palm.json) 查看。
+
+首次克隆项目时，按 [任务 25 的说明](../task25/README.md#编译和启动)编译舵机程序，再给实车跟随命令加上 `--servo ./build/servo_angle`。
+
 ## 实车时建议记录
 
 - 电脑窗口能否连续显示摄像头，断开网络后画面是否会重连。
@@ -151,6 +199,7 @@ python3 extensions/follow/follow_blue.py --preview --tilt
 
 - 打不开摄像头：确认已经安装 `python3-picamera2`，并且没有第二个程序占用相机。USB 摄像头应出现在 `/dev/video0`。
 - 电脑没有画面：两台设备在同一热点下，地址和 8090 端口正确。热点显示无 Internet 时，只要局域网互通，仍然可以看画面。
+- 手掌跟随偶尔黑屏：一次实车排查中，树莓派本机预览流出现过约 2.15 秒的画面间隔，内核在跟随期间反复记录欠压。先用 `--look` 对照，再用 `vcgencmd get_throttled` 和 `journalctl -k -b` 查看供电状态。车端停车保护约为 0.5 秒，电脑端约 0.8 秒未收到新帧就会清空画面。[树莓派供电状态说明](https://www.raspberrypi.com/documentation/computers/os.html#get_throttled)
 - 方向和任务 12 相反：不要改电机引脚。画面上下颠倒时加 `--rotate 180`，左右相反时加 `--mirror`。手动控制和跟随要使用同一组参数。
 - 蓝卡框抖动或套到背景：重新 `--sample`，并拿走其他蓝色物体。光线变化大时也可以直接改 `blue_card.json` 里的 HSV。
 - 8090 端口被占用：先退出另一套拓展预览或手动控制服务。

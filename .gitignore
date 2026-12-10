@@ -12,3 +12,4 @@ known_hosts
 *.pem
 *.key
 *.bak
+/extensions/follow/palm_detection_lite.tflite

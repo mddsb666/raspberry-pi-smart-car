@@ -1,0 +1,9 @@
+{
+  "hsv_lower": [0, 0, 0],
+  "hsv_upper": [179, 255, 60],
+  "min_area_ratio": 0.008,
+  "max_area_ratio": 0.45,
+  "deadzone": 0.18,
+  "speed": 25,
+  "stop_distance_cm": 30
+}
