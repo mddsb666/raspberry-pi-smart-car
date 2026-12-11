@@ -24,6 +24,7 @@
    gcc -O2 task11/drive.c -o build/drive-straight -lwiringPi
    gcc -O2 task12/drive.c -o build/drive -lwiringPi
    gcc -O2 task13/read_sensors.c -o build/read_sensors -lwiringPi
+   gcc -O2 task14/xj.c -o build/track -lwiringPi
    gcc -O2 task16/bz.c -o build/avoid -lwiringPi
    gcc -O2 task17-19/cj.c -o build/measure -lwiringPi
    gcc -O2 task20/servo_test.c task20/pca9685.c -o build/servo_test -lwiringPi
@@ -46,6 +47,7 @@
 
 演示前若需补齐剩余实车记录，可直接运行：
 
+- **任务 14 自动循迹测试**：先 `./build/track decide 0 0`、`./build/track observe 10` 确认黑白电平与转向决策，再在黑线赛道执行 `./build/track drive 25 15`。
 - **任务 16 右侧避障复测**：先 `./build/avoid observe` 确认右侧遮挡输出左转决策，再短时执行 `./build/avoid drive`。
 - **任务 17–18 超声波两组固定距离校准**（建议选 20 cm 与 40 cm 两组）：
   ~~~bash

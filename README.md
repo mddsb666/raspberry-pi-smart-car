@@ -12,7 +12,7 @@
 | 11 前进和后退 | 以 25% 占空比运行 0.5 秒，观察方向与停车 | [drive.c](task11/drive.c) | 前进、后退及停车已验证 |
 | 12 左右转向 | 分别执行短时左转和右转，并支持一分钟自动行驶 | [drive.c](task12/drive.c) | 左右转向及一分钟自动行驶（`auto` 60 秒）均已实车验收通过 |
 | 13 循迹传感器 | 用白纸和黑色表面分别标定左右探头 | [代码](task13/read_sensors.c) · [采样](task13/samples/) | 实测白色为 0、黑色为 1 |
-| 14 自动循迹 | 在黑线赛道上进行闭环循迹 | [早期修复版本](previous-fixes/line-following/xj.py) | 缺少完整器材，暂缓实车验收 |
+| 14 自动循迹 | 先观察双路探头决策，再在黑线赛道上进行低速闭环循迹 | [xj.c](task14/xj.c) · [早期脚本](previous-fixes/line-following/xj.py) | 已补齐适配实车双路探头的 WiringPi 版（支持 `decide`/`observe`/`drive`），待实车测试 |
 | 15 红外避障传感器 | 分别遮挡左、右探头并记录电平 | [采样](task15/samples/) | 两侧已标定，有遮挡为 0、无遮挡为 1 |
 | 16 红外自动避障 | 先观察避让决策，再进行短时试车 | [bz.c](task16/bz.c) | 左侧有障碍时右转并停车已实测，另一方向待复测 |
 | 17–18 超声波测距 | 读取回波、中值滤波并统计固定距离校准误差 | [cj.c](task17-19/cj.c) | 已收到回波，已补齐 `filter`/`calibrate` 模式，两组固定距离实车校准待做 |
@@ -52,6 +52,7 @@ gcc -O2 task10/button.c -o build/button -lwiringPi
 gcc -O2 task11/drive.c -o build/drive-straight -lwiringPi
 gcc -O2 task12/drive.c -o build/drive -lwiringPi
 gcc -O2 task13/read_sensors.c -o build/read_sensors -lwiringPi
+gcc -O2 task14/xj.c -o build/track -lwiringPi
 gcc -O2 task16/bz.c -o build/avoid -lwiringPi
 gcc -O2 task17-19/cj.c -o build/measure -lwiringPi
 gcc -O2 task20/servo_test.c task20/pca9685.c -o build/servo_test -lwiringPi
@@ -60,7 +61,7 @@ gcc -std=c11 -O2 "-DDRIVE_PATH=\"$PWD/build/drive\"" task22/ircontrol.c -o build
 
 - 指示灯、蜂鸣器和按键分别用 `./build/led test`、`./build/fmq test`、`./build/button 15` 测试。
 - `./build/drive forward 25 500` 表示以 25% 占空比前进 500 毫秒。还可以使用 `backward`、`left`、`right`、`stop`，以及任务 12 的一分钟自动行驶模式 `./build/drive auto 25 60`（可先用 `./build/drive plan` 预演路线与时长）。初次确认转向时先架空车轮。
-- `./build/read_sensors` 读取循迹探头，左右分别为 WiringPi 23、25。`./build/avoid observe` 读取左右避障探头 WiringPi 26、27，只显示决策。任务 16 的 `drive` 模式会驱动车轮。
+- `./build/read_sensors` 读取循迹探头，左右分别为 WiringPi 23、25。任务 14 先用 `./build/track decide 0 0` 和 `./build/track observe 10` 验证决策与探头响应，再用 `./build/track drive 25 15` 进行低速循迹（遇持续双黑自动停车）。`./build/avoid observe` 读取左右避障探头 WiringPi 26、27，只显示决策。任务 16 的 `drive` 模式会驱动车轮。
 - 任务 20 先用 `sudo raspi-config` 启用 I²C。用 `sudo i2cdetect -y 1 0x40 0x40` 检查地址，再用 `./build/servo_test check` 读取寄存器。`./build/servo_test test` 会让接在 PW12 的舵机按标称 90°、75°、105°、90° 转动，随后关闭输出。
 
 电机程序中的 WiringPi 1、2、3、4、5、6 分别对应 BCM GPIO 18、27、22、23、24、25。超声波 Trig 和 Echo 使用 WiringPi 28、29，对应 BCM GPIO 20、21。红外遥控接收使用 **BCM GPIO 4**。
