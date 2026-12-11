@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>PI-ROVER FPV · 远程摄像头驾驶舱</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="cockpit" id="cockpit">
+    <!-- 顶部精密仪表栏 -->
+    <header class="topbar">
+      <div class="topbar-group topbar-brand">
+        <span class="status-dot" id="link-dot" aria-hidden="true"></span>
+        <span class="brand-name">PI-ROVER</span>
+        <span class="mode-badge" id="mode-badge">连接中</span>
+      </div>
+
+      <div class="topbar-group topbar-telemetry" aria-label="链路与相机遥测">
+        <div class="metric">
+          <span class="metric-label">画面</span>
+          <span class="metric-value" id="metric-fps">-- FPS</span>
+        </div>
+        <span class="metric-sep" aria-hidden="true"></span>
+        <div class="metric">
+          <span class="metric-label">延迟</span>
+          <span class="metric-value" id="metric-rtt">-- ms</span>
+        </div>
+        <span class="metric-sep" aria-hidden="true"></span>
+        <div class="metric">
+          <span class="metric-label">云台</span>
+          <span class="metric-value" id="metric-gimbal">左 80° · 仰 10°</span>
+        </div>
+        <span class="metric-sep metric-temp-wrap" id="temp-sep" aria-hidden="true" hidden></span>
+        <div class="metric metric-temp-wrap" id="temp-wrap" hidden>
+          <span class="metric-label">温度</span>
+          <span class="metric-value" id="metric-temp">--°C</span>
+        </div>
+      </div>
+
+      <div class="topbar-group topbar-actions">
+        <button type="button" class="tool-btn tool-btn-primary" id="btn-lock" title="锁定鼠标直接转动云台 (F)">
+          <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <circle cx="10" cy="10" r="6.5" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M10 1.8v2.7M10 15.5v2.7M1.8 10h2.7M15.5 10h2.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            <circle cx="10" cy="10" r="1.4" fill="currentColor"/>
+          </svg>
+          <span id="btn-lock-text">锁定鼠标视角</span>
+        </button>
+        <button type="button" class="tool-btn" id="btn-center" title="云台回中 (R)">
+          <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M4.5 10a5.5 5.5 0 1 0 1.4-3.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            <path d="M4.5 4.2v2.8h2.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>回中</span>
+        </button>
+        <button type="button" class="tool-btn" id="btn-snap" title="保存当前画面截图 (P)">
+          <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <rect x="2.5" y="5" width="15" height="11" rx="2" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M7 5l1.2-2h3.6L13 5" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+            <circle cx="10" cy="10.5" r="2.7" stroke="currentColor" stroke-width="1.5"/>
+          </svg>
+          <span>截图</span>
+        </button>
+        <button type="button" class="tool-btn" id="btn-settings" aria-expanded="false" aria-controls="settings-drawer" title="打开操控与云台设置">
+          <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M3 6h9M15 6h2M3 14h2M8 14h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            <circle cx="13.5" cy="6" r="1.8" stroke="currentColor" stroke-width="1.5"/>
+            <circle cx="6.5" cy="14" r="1.8" stroke="currentColor" stroke-width="1.5"/>
+          </svg>
+          <span>设置</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 主 FPV 取景视口 -->
+    <main class="viewport" id="viewport" tabindex="0" aria-label="实时摄像头取景画面，按住拖动或锁定鼠标转动云台">
+      <img class="video-feed" id="video-feed" alt="小车实时摄像头画面" draggable="false">
+      <div class="shutter-flash" id="shutter-flash" aria-hidden="true"></div>
+
+      <!-- 光学取景 HUD（不拦截指针事件） -->
+      <div class="hud-layer" id="hud-layer">
+        <!-- 顶部云台水平方位刻度尺 -->
+        <div class="compass-shell" id="compass-shell">
+          <div class="compass-caret"></div>
+          <div class="compass-window">
+            <div class="compass-tape" id="compass-tape"></div>
+          </div>
+          <div class="compass-readout">
+            <span>PAN</span>
+            <strong id="hud-pan-val">80°</strong>
+          </div>
+        </div>
+
+        <!-- 右侧云台俯仰刻度尺 -->
+        <div class="pitch-shell" id="pitch-shell">
+          <div class="pitch-readout">
+            <span>TILT</span>
+            <strong id="hud-tilt-val">10°</strong>
+          </div>
+          <div class="pitch-track">
+            <div class="pitch-ticks" id="pitch-ticks"></div>
+            <div class="pitch-home" id="pitch-home"></div>
+            <div class="pitch-needle" id="pitch-needle"></div>
+          </div>
+        </div>
+
+        <!-- 中心光学准星 -->
+        <div class="reticle" id="reticle">
+          <span class="reticle-corner tl"></span>
+          <span class="reticle-corner tr"></span>
+          <span class="reticle-corner bl"></span>
+          <span class="reticle-corner br"></span>
+          <span class="reticle-pip"></span>
+        </div>
+
+        <!-- 左下：实时机械键帽 + 左右差速轮力矩指示 -->
+        <div class="drive-cluster">
+          <div class="keycap-pad" aria-label="方向按键控制">
+            <div class="keycap-row">
+              <button type="button" class="keycap" data-key="KeyW" tabindex="-1">W</button>
+            </div>
+            <div class="keycap-row">
+              <button type="button" class="keycap" data-key="KeyA" tabindex="-1">A</button>
+              <button type="button" class="keycap" data-key="KeyS" tabindex="-1">S</button>
+              <button type="button" class="keycap" data-key="KeyD" tabindex="-1">D</button>
+            </div>
+            <div class="keycap-row">
+              <button type="button" class="keycap keycap-wide" data-key="ShiftLeft" tabindex="-1">SHIFT 加速</button>
+            </div>
+          </div>
+
+          <div class="torque-panel">
+            <div class="torque-col">
+              <div class="torque-track">
+                <div class="torque-center-line"></div>
+                <div class="torque-fill" id="bar-left"></div>
+              </div>
+              <span class="torque-label">L <em id="val-left">0</em></span>
+            </div>
+            <div class="torque-col">
+              <div class="torque-track">
+                <div class="torque-center-line"></div>
+                <div class="torque-fill" id="bar-right"></div>
+              </div>
+              <span class="torque-label">R <em id="val-right">0</em></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 底部中位操控提示条（自动静默） -->
+        <div class="hint-pill" id="hint-pill">
+          按住 <b>W A S D</b> 连续行驶 · 拖动画面或按 <b>F</b> 锁定鼠标转云台 · <b>Shift</b> 加速 · <b>R</b> 回中
+        </div>
+      </div>
+
+      <!-- 画面未就绪 / 断线覆盖层 -->
+      <div class="offline-overlay" id="offline-overlay">
+        <div class="offline-card">
+          <div class="offline-ring" aria-hidden="true"></div>
+          <h1 class="offline-title" id="offline-title">正在接入小车摄像头画面</h1>
+          <p class="offline-desc" id="offline-desc">确认电脑与树莓派在同一热点下，画面就绪后即可开始行驶。</p>
+          <button type="button" class="retry-btn" id="btn-reconnect">重新连接画面</button>
+        </div>
+      </div>
+
+      <!-- 轻提示 Toast -->
+      <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+      <!-- 右侧滑出设置抽屉 -->
+      <aside class="drawer" id="settings-drawer" aria-label="操控与云台设置" aria-hidden="true">
+        <div class="drawer-header">
+          <h2>操控与云台调校</h2>
+          <button type="button" class="drawer-close" id="btn-drawer-close" aria-label="关闭设置">✕</button>
+        </div>
+
+        <div class="drawer-body">
+          <section class="drawer-section">
+            <h3>鼠标视角</h3>
+            <label class="field-row" for="opt-sensitivity">
+              <span>鼠标灵敏度</span>
+              <output id="opt-sensitivity-val">0.18°/px</output>
+            </label>
+            <input type="range" id="opt-sensitivity" min="0.05" max="0.45" step="0.01" value="0.18">
+
+            <label class="toggle-row">
+              <span>反转左右视角 (Pan)</span>
+              <input type="checkbox" id="opt-rev-pan">
+            </label>
+            <label class="toggle-row">
+              <span>反转上下视角 (Tilt)</span>
+              <input type="checkbox" id="opt-rev-tilt">
+            </label>
+            <label class="toggle-row">
+              <span>显示光学取景 HUD</span>
+              <input type="checkbox" id="opt-hud" checked>
+            </label>
+          </section>
+
+          <section class="drawer-section" id="drawer-gimbal-section">
+            <h3>云台精调</h3>
+            <label class="field-row" for="opt-pan">
+              <span>左右轴角度 (PW13)</span>
+              <output id="opt-pan-val">80°</output>
+            </label>
+            <input type="range" id="opt-pan" min="10" max="150" step="1" value="80">
+
+            <label class="field-row" for="opt-tilt">
+              <span>上下轴角度 (PW14)</span>
+              <output id="opt-tilt-val">10°</output>
+            </label>
+            <input type="range" id="opt-tilt" min="0" max="50" step="1" value="10">
+
+            <button type="button" class="drawer-btn" id="btn-drawer-center">恢复校准中位</button>
+          </section>
+
+          <section class="drawer-section">
+            <h3>图传画质</h3>
+            <label class="field-row" for="opt-quality">
+              <span>JPEG 压缩质量</span>
+              <output id="opt-quality-val">72</output>
+            </label>
+            <input type="range" id="opt-quality" min="35" max="92" step="1" value="72">
+            <p class="field-note">热点信号较弱时调低画质可显著降低延迟。</p>
+          </section>
+
+          <section class="drawer-section">
+            <h3>快捷键一览</h3>
+            <dl class="shortcut-list">
+              <div><dt>W A S D</dt><dd>连续移动与弧线转向</dd></div>
+              <div><dt>Shift</dt><dd>按住临时冲刺 (+10%)</dd></div>
+              <div><dt>F / 双击画面</dt><dd>锁定 / 释放鼠标视角</dd></div>
+              <div><dt>按住拖动</dt><dd>自由拖拽转动云台</dd></div>
+              <div><dt>↑ ↓ ← →</dt><dd>键盘微调云台方向</dd></div>
+              <div><dt>R / 中键</dt><dd>云台一键回中</dd></div>
+              <div><dt>1 / 2 / 3</dt><dd>精准 / 标准 / 疾驰档位</dd></div>
+              <div><dt>Space</dt><dd>立即急停</dd></div>
+              <div><dt>P</dt><dd>保存当前画面截图</dd></div>
+            </dl>
+          </section>
+        </div>
+      </aside>
+    </main>
+
+    <!-- 底部触控与档位底栏 -->
+    <footer class="dock">
+      <div class="dock-status">
+        <span class="drive-pill" id="drive-pill">待命停车</span>
+        <span class="drive-sub" id="drive-sub">L 0% · R 0%</span>
+      </div>
+
+      <div class="dock-gears" role="group" aria-label="行驶速度档位">
+        <button type="button" class="gear-btn" data-gear="18"><span>1</span><em class="gear-word"> 精准</em> 18%</button>
+        <button type="button" class="gear-btn is-active" data-gear="25"><span>2</span><em class="gear-word"> 标准</em> 25%</button>
+        <button type="button" class="gear-btn" data-gear="35"><span>3</span><em class="gear-word"> 疾驰</em> 35%</button>
+        <div class="speed-slider-wrap">
+          <input type="range" id="speed-slider" min="10" max="40" step="1" value="25" aria-label="微调占空比">
+          <span class="speed-readout" id="speed-readout">25%</span>
+        </div>
+      </div>
+
+      <div class="dock-right">
+        <button type="button" class="stop-btn" id="btn-stop" title="立即停止电机 (Space)">
+          急停 <kbd>SPACE</kbd>
+        </button>
+        <button type="button" class="tool-btn" id="btn-fullscreen" title="切换全屏">
+          全屏
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

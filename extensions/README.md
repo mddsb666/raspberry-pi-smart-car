@@ -31,50 +31,77 @@ python3 -m pip install -r extensions/manual/requirements.txt
 
 如果系统不允许直接 pip，用发行版软件包。Fedora 可以执行 `sudo dnf install python3-opencv python3-pygame python3-numpy`。Debian 或 Ubuntu 可以执行 `sudo apt install python3-opencv python3-pygame python3-numpy`。
 
-不接小车时，可以在电脑上检查决策和网络协议：
+不接小车时，可以在电脑上检查云台、决策、分包和服务端协议：
 
 ~~~bash
+python3 extensions/common/gimbal.py
 python3 extensions/manual/drive_state.py
 python3 extensions/manual/jpeg_stream.py
+python3 extensions/manual/desktop.py --self-test
 python3 extensions/manual/car_server.py --self-test
 python3 extensions/follow/guide.py
 python3 extensions/follow/follow_blue.py --self-test
 ~~~
 
-五条命令都应打印“自测通过”。最后一项需要 OpenCV 和 NumPy，使用模拟画面验证黑卡识别、转向、俯仰和超时停车。
+七条命令都应打印“自测通过”。不接硬件也可以直接运行本地 3D 模拟演示模式体验网页驾驶舱：
 
-## 桌面手动控制
+~~~bash
+python3 extensions/manual/car_server.py --demo
+~~~
 
-先把小车放在空旷地面。树莓派上：
+随后在浏览器打开 `http://127.0.0.1:8090/` 即可体验 WASD 连续移动与鼠标转动云台。
+
+## 远程摄像头游戏式控制（网页驾驶舱 + 桌面窗口）
+
+先把小车放在空旷地面。树莓派上启动服务端：
 
 ~~~bash
 python3 extensions/manual/car_server.py
 ~~~
 
-默认画面 640×480，监听 8090。终端会打印电脑上要执行的命令。电脑上把地址换成小车 IP：
+默认画面 640×480、目标 24 FPS、按需 JPEG 编码、监听 8090 端口，并自动接管 PCA9685 双轴云台（PW13 左右轴中位 80°、范围 10°～150°；PW14 上下轴中位 10°、范围 0°～50°；空闲约 0.65 秒自动断电省电防抖）。若未接云台或暂不想启用，可加 `--no-gimbal`。
+
+### 方式一：浏览器网页驾驶舱（推荐，无需电脑安装依赖）
+
+在同一热点下的电脑或手机浏览器直接打开：
+
+~~~text
+http://小车IP:8090/
+~~~
+
+支持类游戏操控手感：
+
+| 操作 | 动作 |
+| --- | --- |
+| 按住 W / S | 连续前进 / 后退 |
+| 按住 A / D | 原地左转 / 原地右转 |
+| 组合按住 W+A / W+D / S+A / S+D | 连续弧线差速转向（前进/倒车时平滑转弯） |
+| 按住 Shift | 临时冲刺加速（当前档位 +10%，硬上限 40%） |
+| 按住画面拖动鼠标 | 自由拖动平滑转动云台视角（手机同样支持单指拖动） |
+| 点击「锁定鼠标视角」或按 F / 双击画面 | 进入 FPS 指针锁定模式，移动鼠标直接转云台，按 Esc 退出锁定 |
+| 方向键 ↑ ↓ ← → | 键盘微调云台上下左右 |
+| R 或鼠标中键 | 云台一键回中（80° / 10°） |
+| 1 / 2 / 3 或 +/- | 切换精准 (18%) / 标准 (25%) / 疾驰 (35%) 档位或微调占空比 |
+| P | 保存当前画面高清截图 |
+| 松开移动键或按空格 | 立即停车 |
+
+右上角「设置」抽屉可实时调节鼠标灵敏度、反转 Pan/Tilt 方向、云台单轴精调滑杆与图传 JPEG 画质（弱网时可调低画质降延迟）。
+
+### 方式二：Pygame 桌面窗口（同样支持鼠标转云台与只读预览）
+
+电脑上把地址换成小车 IP：
 
 ~~~bash
 python3 extensions/manual/desktop.py 192.168.1.20
 ~~~
 
-点击画面窗口后：
+桌面窗口采用 HTTP/1.1 Keep-Alive 长连接和低延迟流读取，支持相同的 WASD 组合弧线行驶、Shift 加速、1/2/3 换档、左键拖拽或按 F/Tab 锁定鼠标转云台、R 回中、P 截图、空格急停、Q/Esc 退出。
 
-| 按键 | 动作 |
-| --- | --- |
-| 按住 W | 前进 |
-| 按住 A | 左转，左侧车轮反转 |
-| 按住 S | 后退 |
-| 按住 D | 右转，右侧车轮反转 |
-| 松开按键或按空格 | 停车 |
-| Q 或 Esc | 停车并关闭窗口 |
+窗口失焦、切标签页或关闭时都会立即停车。按住期间前端大约每 0.18 秒发送一次心跳；小车超过 0.7 秒没有收到指令会自动停车。摄像头首次读取失败或超过 0.5 秒无新帧时，车端清空旧画面并拒绝行驶指令（返回 503），停车与云台查询仍可正常响应。用 Ctrl+C 或 SIGTERM 可安全停止电机并关闭云台 PWM 输出。
 
-窗口失焦时也会停车。按住期间电脑大约每 0.2 秒送一次指令；小车超过 0.7 秒没有收到指令就停车。所以关掉窗口、电脑程序崩溃，或网络断开后，车会自己停下。
+摄像头装反时可加 `--rotate 180`，左右相反加 `--mirror`，也可通过 `--fps`、`--quality`、`--pan-center`、`--tilt-center`、`--pan-min`、`--pan-max`、`--tilt-min`、`--tilt-max`、`--no-reverse-pan`、`--no-reverse-tilt` 调整相机与云台参数。
 
-摄像头首次读取失败或超时后，车端清除旧画面并拒绝行驶指令，停车指令仍可接受。画面恢复后重新按方向键。用 Ctrl+C 或普通的 SIGTERM 可以退出手动服务并停止电机。
-
-摄像头装反时，树莓派命令加上同样的参数，例如 `--rotate 180`。画面左右相反时加 `--mirror`。加了镜像之后，画面右侧仍然表示小车应该向右转。
-
-只看画面、不开车时：
+只看画面、不开车时（也用于视觉跟随预览）：
 
 ~~~bash
 python3 extensions/manual/desktop.py 192.168.1.20 --view

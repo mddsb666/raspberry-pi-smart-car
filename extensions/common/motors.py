@@ -41,13 +41,18 @@ class Motors:
         right = max(-self.LIMIT, min(self.LIMIT, int(round(right))))
         if (left, right) == self._applied:
             return
+        prev_left, prev_right = (0, 0) if self._applied is None else self._applied
+        left_dir_changed = self._applied is None or (left > 0) != (prev_left > 0) or (left < 0) != (prev_left < 0)
+        right_dir_changed = self._applied is None or (right > 0) != (prev_right > 0) or (right < 0) != (prev_right < 0)
         gpio = self.GPIO
-        self.pwm_a.ChangeDutyCycle(0)
-        self.pwm_b.ChangeDutyCycle(0)
-        gpio.output(self.AIN1, left > 0)
-        gpio.output(self.AIN2, left < 0)
-        gpio.output(self.BIN1, right > 0)
-        gpio.output(self.BIN2, right < 0)
+        if left_dir_changed:
+            self.pwm_a.ChangeDutyCycle(0)
+            gpio.output(self.AIN1, left > 0)
+            gpio.output(self.AIN2, left < 0)
+        if right_dir_changed:
+            self.pwm_b.ChangeDutyCycle(0)
+            gpio.output(self.BIN1, right > 0)
+            gpio.output(self.BIN2, right < 0)
         self.pwm_a.ChangeDutyCycle(abs(left))
         self.pwm_b.ChangeDutyCycle(abs(right))
         self._applied = (left, right)
