@@ -1,4 +1,4 @@
-"""手动行驶的指令和失联停车。不接触 GPIO，方便在电脑上自测。"""
+"""手动行驶和云台俯仰的指令及状态。不接触 GPIO/I2C，方便在电脑上自测。"""
 
 import time
 
@@ -10,6 +10,18 @@ LABELS = {
     "right": "右转",
     "stop": "停车",
 }
+
+TILT_ACTIONS = ("up", "down", "center")
+TILT_LABELS = {
+    "up": "上仰",
+    "down": "下俯",
+    "center": "回中",
+}
+TILT_CHANNEL = 14
+TILT_CENTER = 10
+TILT_MIN = 0
+TILT_MAX = 30
+TILT_STEP = 3
 
 
 class DriveState:
@@ -54,6 +66,36 @@ class DriveState:
         return False
 
 
+class TiltState:
+    """云台俯仰目标角度状态。按标称角度限制行程。"""
+
+    def __init__(self, center=TILT_CENTER, min_angle=TILT_MIN, max_angle=TILT_MAX,
+                 step=TILT_STEP, reverse=False):
+        if not 0 <= min_angle <= center <= max_angle <= 180:
+            raise ValueError("云台角度须满足 0 <= 最小 <= 中位 <= 最大 <= 180")
+        if step < 1 or step > 45:
+            raise ValueError("云台步进必须在 1～45 度之间")
+        self.center = int(center)
+        self.min_angle = int(min_angle)
+        self.max_angle = int(max_angle)
+        self.step = int(step)
+        self.reverse = bool(reverse)
+        self.target = self.center
+
+    def apply(self, action):
+        """根据俯仰指令更新并返回目标角度。"""
+        if action not in TILT_ACTIONS:
+            raise ValueError(action)
+        if action == "center":
+            self.target = self.center
+            return self.target
+        delta = -self.step if action == "up" else self.step
+        if self.reverse:
+            delta = -delta
+        self.target = max(self.min_angle, min(self.max_angle, self.target + delta))
+        return self.target
+
+
 class HeldKeys:
     """记录正在按下的键。后按下的键优先，松开后回到仍按着的键。"""
 
@@ -73,11 +115,11 @@ class HeldKeys:
     def clear(self):
         self._order.clear()
 
-    def action(self, mapping):
+    def action(self, mapping, default="stop"):
         for key in reversed(self._order):
             if key in mapping:
                 return mapping[key]
-        return "stop"
+        return default
 
 
 def self_test():
@@ -132,7 +174,28 @@ def self_test():
     assert held.action(mapping) == "forward"
     held.clear()
     assert held.action(mapping) == "stop"
-    print("行驶状态自测通过")
+    assert held.action(mapping, default=None) is None
+
+    tilt = TiltState()
+    assert tilt.target == 10
+    assert tilt.apply("up") == 7
+    assert tilt.apply("up") == 4
+    assert tilt.apply("up") == 1
+    assert tilt.apply("up") == 0
+    assert tilt.apply("up") == 0
+    assert tilt.apply("down") == 3
+    assert tilt.apply("center") == 10
+    rev = TiltState(center=10, min_angle=0, max_angle=30, step=5, reverse=True)
+    assert rev.apply("up") == 15
+    assert rev.apply("down") == 10
+    assert rev.apply("down") == 5
+    try:
+        tilt.apply("left")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("非法云台指令应被拒绝")
+    print("行驶与云台状态自测通过")
 
 
 if __name__ == "__main__":

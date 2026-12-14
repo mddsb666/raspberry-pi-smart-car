@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""电脑端：窗口显示小车摄像头，按住 WASD 行驶，松开停车。"""
+"""电脑端：窗口显示小车摄像头，按住 WASD 行驶，方向键上/下调节云台俯仰。"""
 
+import json
 import os
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from drive_state import LABELS, HeldKeys
+from drive_state import LABELS, TILT_LABELS, HeldKeys
 from jpeg_stream import extract, parse_target
 
 PORT = 8090
@@ -41,6 +43,12 @@ KEYS = {
     pygame.K_d: "right",
 }
 
+TILT_HOLD_KEYS = {
+    pygame.K_UP: "up",
+    pygame.K_DOWN: "down",
+}
+TILT_REPEAT_SECONDS = 0.45
+
 
 class Session:
     def __init__(self):
@@ -50,6 +58,7 @@ class Session:
         self.action = "stop"
         self.status = "正在连接小车摄像头…"
         self.link = ""
+        self.tilt_info = ""
         self.quit = False
 
     def set_frame(self, frame):
@@ -73,6 +82,10 @@ class Session:
         with self.lock:
             self.link = link
 
+    def set_tilt_info(self, tilt_info):
+        with self.lock:
+            self.tilt_info = tilt_info
+
     def set_action(self, action):
         with self.lock:
             self.action = action
@@ -80,7 +93,7 @@ class Session:
     def snapshot(self):
         with self.lock:
             self._expire_frame_locked()
-            return self.frame, self.action, self.status, self.link
+            return self.frame, self.action, self.status, self.link, self.tilt_info
 
     def drive_action(self):
         with self.lock:
@@ -99,6 +112,127 @@ def post_action(url, action):
     request = urllib.request.Request(url, data=action.encode(), method="POST")
     with urllib.request.urlopen(request, timeout=1.0) as response:
         response.read()
+
+
+def request_tilt(url, action=None):
+    method = "GET" if action is None else "POST"
+    data = None if action is None else action.encode()
+    request = urllib.request.Request(url, data=data, method=method)
+    with urllib.request.urlopen(request, timeout=1.5) as response:
+        raw = response.read().decode("utf-8", "replace")
+        return response.status, json.loads(raw) if raw.strip() else None
+
+
+def format_tilt_status(payload):
+    if not payload.get("enabled", True):
+        return "云台未启用"
+    if payload.get("error"):
+        return "云台错误"
+    target = payload.get("target")
+    if target is None:
+        return ""
+    min_angle = payload.get("min")
+    max_angle = payload.get("max")
+    if target in (min_angle, max_angle):
+        return f"云台 {target}°(极限)"
+    return f"云台 {target}°"
+
+
+class TiltSender:
+    def __init__(self, url, session, stop_event, view_only):
+        self.url = url
+        self.session = session
+        self.stop_event = stop_event
+        self.view_only = view_only
+        self.condition = threading.Condition()
+        self.pending = deque()
+        self.held = None
+        self.known = False
+        self.last_sent = 0.0
+
+    def trigger(self, action):
+        if self.view_only:
+            return
+        with self.condition:
+            if len(self.pending) < 4:
+                self.pending.append(action)
+            self.condition.notify_all()
+
+    def set_held(self, action):
+        if self.view_only:
+            return
+        with self.condition:
+            self.held = action
+            self.condition.notify_all()
+
+    def wake(self):
+        with self.condition:
+            self.condition.notify_all()
+
+    def _query_initial(self):
+        try:
+            _status, payload = request_tilt(self.url)
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                self.known = True
+            return
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+            return
+        self.known = True
+        if isinstance(payload, dict):
+            self.session.set_tilt_info(format_tilt_status(payload))
+
+    def _send(self, action):
+        try:
+            _status, payload = request_tilt(self.url, action)
+        except urllib.error.HTTPError as error:
+            text = "云台请求失败"
+            try:
+                payload = json.loads(error.read().decode("utf-8", "replace"))
+                if isinstance(payload, dict) and payload.get("error"):
+                    text = payload["error"]
+            except (ValueError, OSError):
+                if error.code == 404:
+                    text = "车端不支持云台"
+            self.session.set_tilt_info(text)
+            return
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+            self.session.set_tilt_info("云台指令发送失败")
+            return
+        self.known = True
+        if isinstance(payload, dict):
+            self.session.set_tilt_info(format_tilt_status(payload))
+        else:
+            self.session.set_tilt_info(f"云台：{TILT_LABELS.get(action, action)}")
+
+    def loop(self):
+        if self.view_only:
+            return
+        last_probe = 0.0
+        while not self.stop_event.is_set():
+            action = None
+            should_probe = False
+            with self.condition:
+                now = time.monotonic()
+                if self.pending:
+                    action = self.pending.popleft()
+                elif self.held is not None and now - self.last_sent >= TILT_REPEAT_SECONDS:
+                    action = self.held
+                elif not self.known and now - last_probe >= 1.5:
+                    should_probe = True
+                else:
+                    timeout = 0.5
+                    if self.held is not None:
+                        timeout = max(0.02, TILT_REPEAT_SECONDS - (now - self.last_sent))
+                    self.condition.wait(timeout=timeout)
+                    continue
+            if should_probe:
+                last_probe = time.monotonic()
+                self._query_initial()
+                continue
+            self._send(action)
+            with self.condition:
+                self.last_sent = time.monotonic()
 
 
 class Sender:
@@ -194,7 +328,7 @@ def frame_surface(frame):
 
 
 def draw(screen, font, chinese, session, view_only):
-    frame, action, status, link = session.snapshot()
+    frame, action, status, link, tilt_info = session.snapshot()
     screen.fill((20, 20, 20))
     if frame is not None:
         surface = frame_surface(frame)
@@ -204,13 +338,16 @@ def draw(screen, font, chinese, session, view_only):
         scaled = pygame.transform.smoothscale(surface, size)
         screen.blit(scaled, ((WINDOW_WIDTH - size[0]) // 2, (PICTURE_HEIGHT - size[1]) // 2))
     help_text = (
-        "W 前进   A 左转   S 后退   D 右转   空格或松开停车   Q 退出"
+        "WASD 行驶  空格/松开停车  ↑/↓ 云台俯仰  C 云台回中  Q 退出"
         if chinese else
-        "W forward  A left  S back  D right  release or space stops  Q quit"
+        "WASD drive  Space/release stop  Up/Down tilt  C center  Q quit"
     )
     if view_only:
         help_text = "只看画面   Q 退出" if chinese else "view only   Q quit"
-    line = f"{status}  {link}  {LABELS.get(action, action)}"
+    parts = [status, link, LABELS.get(action, action)]
+    if tilt_info and not view_only:
+        parts.append(tilt_info)
+    line = "  ".join(part for part in parts if part)
     screen.blit(font.render(line, True, (240, 240, 240)), (16, PICTURE_HEIGHT + 8))
     screen.blit(font.render(help_text, True, (180, 180, 180)), (16, PICTURE_HEIGHT + 32))
     pygame.display.flip()
@@ -228,7 +365,7 @@ def install_signal(stop_event, session):
     signal.signal(signal.SIGTERM, handle)
 
 
-def run_window(session, sender, stop_event, view_only):
+def run_window(session, sender, tilt_sender, stop_event, view_only):
     pygame.display.init()
     pygame.font.init()
     screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
@@ -236,6 +373,7 @@ def run_window(session, sender, stop_event, view_only):
     font, chinese = load_font(22)
     clock = pygame.time.Clock()
     held = HeldKeys()
+    held_tilt = HeldKeys()
     focus_lost = getattr(pygame, "WINDOWFOCUSLOST", None)
     try:
         while not session.quit and not stop_event.is_set():
@@ -244,29 +382,46 @@ def run_window(session, sender, stop_event, view_only):
                     session.quit = True
                 elif focus_lost is not None and event.type == focus_lost:
                     held.clear()
+                    held_tilt.clear()
                     session.set_action("stop")
+                    tilt_sender.set_held(None)
                 elif event.type == pygame.KEYDOWN and not getattr(event, "repeat", False):
                     if event.key in (pygame.K_q, pygame.K_ESCAPE):
                         session.quit = True
-                    elif event.key == pygame.K_SPACE or view_only:
+                    elif view_only:
+                        held.clear()
+                        session.set_action("stop")
+                    elif event.key == pygame.K_SPACE:
                         held.clear()
                         session.set_action("stop")
                     elif event.key in KEYS:
                         held.press(event.key)
                         session.set_action(held.action(KEYS))
+                    elif event.key in TILT_HOLD_KEYS:
+                        held_tilt.press(event.key)
+                        tilt_sender.set_held(held_tilt.action(TILT_HOLD_KEYS, default=None))
+                        tilt_sender.trigger(TILT_HOLD_KEYS[event.key])
+                    elif event.key == pygame.K_c:
+                        tilt_sender.trigger("center")
                 elif event.type == pygame.KEYUP and not view_only:
-                    held.release(event.key)
-                    session.set_action(held.action(KEYS))
+                    if event.key in KEYS:
+                        held.release(event.key)
+                        session.set_action(held.action(KEYS))
+                    elif event.key in TILT_HOLD_KEYS:
+                        held_tilt.release(event.key)
+                        tilt_sender.set_held(held_tilt.action(TILT_HOLD_KEYS, default=None))
             draw(screen, font, chinese, session, view_only)
             clock.tick(30)
     finally:
         session.set_action("stop")
+        tilt_sender.set_held(None)
         if not view_only:
             try:
                 sender.send("stop")
             except (urllib.error.URLError, TimeoutError, OSError):
                 pass
         stop_event.set()
+        tilt_sender.wake()
         pygame.display.quit()
 
 
@@ -277,11 +432,12 @@ def main(argv):
         raise SystemExit(
             "用法：python3 extensions/manual/desktop.py 小车IP [--view]\n"
             "例如：python3 extensions/manual/desktop.py 192.168.1.20\n"
-            "--view 只显示画面，不发送行驶指令。窗口需要处于焦点才能接收按键。"
+            "--view 只显示画面，不发送行驶与云台指令。窗口需要处于焦点才能接收按键。"
         )
     host, port = parse_target(arguments[0], PORT)
     stream = f"http://{host}:{port}/stream"
     drive = f"http://{host}:{port}/drive"
+    tilt = f"http://{host}:{port}/tilt"
     session = Session()
     stop_event = threading.Event()
     install_signal(stop_event, session)
@@ -289,13 +445,16 @@ def main(argv):
         target=read_frames, args=(stream, session, stop_event), daemon=True
     ).start()
     sender = Sender(drive, session, stop_event, view_only)
+    tilt_sender = TiltSender(tilt, session, stop_event, view_only)
     if not view_only:
         threading.Thread(target=sender.loop, daemon=True).start()
-    print(f"正在连接 {host}:{port}。请点击画面窗口后使用 WASD。", flush=True)
+        threading.Thread(target=tilt_sender.loop, daemon=True).start()
+    print(f"正在连接 {host}:{port}。请点击画面窗口后使用 WASD 行驶，↑/↓ 和 C 控制云台俯仰。", flush=True)
     try:
-        run_window(session, sender, stop_event, view_only)
+        run_window(session, sender, tilt_sender, stop_event, view_only)
     except pygame.error as error:
         stop_event.set()
+        tilt_sender.wake()
         raise SystemExit(f"无法打开桌面窗口：{error}") from error
     return 0
 

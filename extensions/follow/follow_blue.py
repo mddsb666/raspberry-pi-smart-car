@@ -43,19 +43,21 @@ class App:
     stop_event = threading.Event()
     frame_lock = threading.Lock()
     target_label = TARGET_LABELS["blue"]
+    frame_timeout = FRAME_TIMEOUT
 
 
 class FollowDrive:
-    def __init__(self, motors, stop_event, now=time.monotonic):
+    def __init__(self, motors, stop_event, frame_timeout=FRAME_TIMEOUT, now=time.monotonic):
         self.motors = motors
         self.stop_event = stop_event
+        self.frame_timeout = frame_timeout
         self.now = now
         self.lock = threading.Lock()
         self.deadline = None
 
     def apply(self, left, right, frame_at):
         with self.lock:
-            deadline = frame_at + FRAME_TIMEOUT
+            deadline = frame_at + self.frame_timeout
             if self.stop_event.is_set() or self.now() >= deadline:
                 self._stop_locked()
                 return False
@@ -178,7 +180,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/stream":
             def latest():
                 with App.frame_lock:
-                    if App.frame_at is not None and time.monotonic() - App.frame_at < FRAME_TIMEOUT:
+                    if App.frame_at is not None and time.monotonic() - App.frame_at < App.frame_timeout:
                         return App.jpeg
                     return None
 
@@ -209,7 +211,7 @@ def publish(frame, observed):
         App.frame_at = observed
 
 
-def follow(camera, motors, config, preview, ultrasonic, tilt=None, *, target, detect):
+def follow(camera, motors, config, preview, ultrasonic, tilt=None, *, target, detect, frame_timeout=FRAME_TIMEOUT):
     App.target_label = TARGET_LABELS[target]
     server = None
     if preview:
@@ -228,7 +230,7 @@ def follow(camera, motors, config, preview, ultrasonic, tilt=None, *, target, de
     last_range = 0.0
     started = time.monotonic()
     last_frame = None
-    drive = FollowDrive(motors, App.stop_event) if motors is not None else None
+    drive = FollowDrive(motors, App.stop_event, frame_timeout) if motors is not None else None
     watchdog = threading.Thread(target=drive.watch, daemon=True) if drive is not None else None
     tilt_worker = threading.Thread(target=tilt.run, daemon=True) if tilt is not None else None
     if watchdog is not None:
@@ -246,7 +248,7 @@ def follow(camera, motors, config, preview, ultrasonic, tilt=None, *, target, de
                     drive.stop()
                 break
             observed = time.monotonic()
-            if frame is None or observed - began >= FRAME_TIMEOUT:
+            if frame is None or observed - began >= frame_timeout:
                 if drive is not None:
                     drive.stop()
                 seen = 0
@@ -259,7 +261,7 @@ def follow(camera, motors, config, preview, ultrasonic, tilt=None, *, target, de
                         App.frame_at = None
                 App.stop_event.wait(0.05)
                 continue
-            if last_frame is None or observed - last_frame >= FRAME_TIMEOUT:
+            if last_frame is None or observed - last_frame >= frame_timeout:
                 seen = 0
             last_frame = observed
             height, width = frame.shape[:2]
@@ -387,6 +389,7 @@ def main(argv):
                         help="上下轴使用的舵机程序路径")
     parser.add_argument("--config", type=Path, help="指定 HSV 和跟随参数的配置文件")
     parser.add_argument("--palm-model", type=Path, default=PALM_MODEL, help="手掌检测 TFLite 模型路径")
+    parser.add_argument("--frame-timeout", type=float, help="单帧视觉结果的有效期，秒。手掌模式默认 1.5，其他默认 0.5")
     add_camera_args(parser)
     args = parser.parse_args(argv)
     uses_color = args.target != "palm"
@@ -409,6 +412,10 @@ def main(argv):
     width = args.width or 320
     height = args.height or 240
     target_label = TARGET_LABELS[args.target]
+    frame_timeout = args.frame_timeout
+    if frame_timeout is None:
+        frame_timeout = 1.5 if args.target == "palm" else FRAME_TIMEOUT
+    App.frame_timeout = frame_timeout
     default_config = f"{args.target}_card.json" if uses_color else "palm.json"
     config_path = args.config or Path(__file__).with_name(default_config)
     config = load_config(config_path, uses_color=uses_color)
@@ -456,7 +463,8 @@ def main(argv):
         else:
             print(f"只观察{target_label}，电机不会转动。Ctrl+C 退出。", flush=True)
         follow(camera, motors, config, preview=args.look or args.preview,
-               ultrasonic=args.ultrasonic and motors is not None, tilt=tilt, target=args.target, detect=detect)
+               ultrasonic=args.ultrasonic and motors is not None, tilt=tilt, target=args.target, detect=detect,
+               frame_timeout=frame_timeout)
     finally:
         App.stop_event.set()
         if motors is not None:
