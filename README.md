@@ -107,6 +107,11 @@ gpio_ir_recv rc-empty /etc/rc_keymaps/car-course-nec.toml
 
 让电脑和小车接入同一热点，优先使用 2.4 GHz。小车地址以热点的已连接设备列表为准。在电脑终端运行 `ssh 用户名@小车IP`，看到树莓派提示符后执行 Linux 命令。树莓派重启时 SSH 会断开，等设备重新出现在热点列表后再连接。热点显示“无 Internet”时，如果两台设备仍能在局域网互访，SSH 和本地网页控制仍可使用。
 
+如果小车开启了 mDNS（树莓派默认开启），也可以用主机名代替 IP，免去每次查地址。本车的连接命令为：
+
+~~~bash
+ssh zoey@zoey.local
+~~~
 ## 早期修复代码
 
 - [循迹脚本](previous-fixes/line-following/xj.py) 使用 RPi.GPIO，包含边沿检测和速度调整。闭环赛道验收待做。
