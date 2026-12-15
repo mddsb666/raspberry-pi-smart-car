@@ -13,3 +13,6 @@ known_hosts
 *.key
 *.bak
 /extensions/follow/palm_detection_lite.tflite
+
+/task14/logs/
+/previous-fixes/line-following/logs/

@@ -12,7 +12,7 @@
 | 11 前进和后退 | 以 25% 占空比运行 0.5 秒，观察方向与停车 | [drive.c](task11/drive.c) | 前进、后退及停车已验证 |
 | 12 左右转向 | 分别执行短时左转和右转 | [drive.c](task12/drive.c) | 左右转向已验证，课程中的一分钟自动行驶待做 |
 | 13 循迹传感器 | 用白纸和黑色表面分别标定左右探头 | [代码](task13/read_sensors.c) · [采样](task13/samples/) | 实测白色为 0、黑色为 1 |
-| 14 自动循迹 | 在黑线赛道上进行闭环循迹 | [早期修复版本](previous-fixes/line-following/xj.py) | 缺少完整器材，暂缓实车验收 |
+| 14 自动循迹 | 在黑线赛道上进行闭环循迹 | [双路循迹 V8](task14/xj_v8.py) · [参数与实测](task14/README.md) | 直角专项测试默认参数通过 4/5 次，提高灵敏度后通过 5/5 次，整圈待复测 |
 | 15 红外避障传感器 | 分别遮挡左、右探头并记录电平 | [采样](task15/samples/) | 两侧已标定，有遮挡为 0、无遮挡为 1 |
 | 16 红外自动避障 | 先观察避让决策，再进行短时试车 | [bz.c](task16/bz.c) | 左侧有障碍时右转并停车已实测，另一方向待复测 |
 | 17–18 超声波测距 | 读取回波并观察固定距离下的变化 | [cj.c](task17-19/cj.c) | 已收到回波，读数有跳变，两组固定距离校准待做 |
@@ -114,7 +114,7 @@ ssh zoey@zoey.local
 ~~~
 ## 早期修复代码
 
-- [循迹脚本](previous-fixes/line-following/xj.py) 使用 RPi.GPIO，包含边沿检测和速度调整。闭环赛道验收待做。
+- [早期循迹脚本](previous-fixes/line-following/xj_log.py) 与 [V2～V7](previous-fixes/line-following/) 保留用于对比。当前双路循迹请使用 [任务 14](task14/README.md)。
 - [早期 TCP 控制](previous-fixes/tcp-control/) 在约 700 毫秒内收不到有效指令时停车。任务 24 本次验收使用[网页控制版](task24/README.md)。
 - [Flask 网页控制](previous-fixes/web-control/) 使用 Flask 和 RPi.GPIO，提供方向控制和摇杆接口，失联超时为 0.7 秒。网页视频需要独立的 8080 端口视频流。控制接口没有身份认证，只在受信任的实验局域网使用。
 - [早期避障源码](previous-fixes/legacy-obstacle/bz.c) 留作回看。复现实验时采用已按这台小车标定的 [任务 16 版本](task16/bz.c)。
